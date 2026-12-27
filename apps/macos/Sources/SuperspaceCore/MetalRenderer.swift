@@ -65,6 +65,10 @@ public final class MetalRenderer {
 
     public let pipelines: MetalPipelineLibrary
     public let timingRing = FrameTimingRing(capacity: 128)
+    /// Routes contiguous Mode 0 solid/border UI batches through the lean zero-texture `uiSolidPipeline` PSO (ZeroKit v0.4.0).
+    public var allowFastSolidUIPath: Bool = true
+    /// Number of Mode 0 fast-path solid draw calls encoded in the most recent frame (diagnostic/test telemetry).
+    public private(set) var lastSolidFastPathDrawCount: Int = 0
     public private(set) var targetAllocationCount: Int = 0
     public var precompiledMetallibLoaded: Bool { pipelines.precompiledMetallibLoaded }
     public var psoArchiveLoadedFromDisk: Bool { pipelines.psoArchiveLoadedFromDisk }
@@ -648,7 +652,8 @@ public final class MetalRenderer {
         appWindowProvider: AppWindowTextureProvider? = nil,
         presentsWithTransaction: Bool = false,
         drawableWaitMs: Double = 0,
-        expectedVsyncMs: Double = 8.333
+        expectedVsyncMs: Double = 8.333,
+        isIdleFinalFrame: Bool = false
     ) -> Bool {
         let pxW = max(4, drawable.texture.width)
         let pxH = max(4, drawable.texture.height)
@@ -689,19 +694,28 @@ public final class MetalRenderer {
 
         // Skip attaching `addPresentedHandler` on synchronous live-resize frames so drawables recycle immediately.
         // Record directly into zero-allocation `timingRing` with ZERO per-frame `DispatchQueue.main.async` unless an explicit callback is attached.
-        if !presentsWithTransaction {
+        if presentsWithTransaction {
+            if isIdleFinalFrame {
+                timingRing.resetPresentedBaseline()
+            }
+        } else {
             let ring = self.timingRing
             let presentedCb = self.onFramePresented
             #if !targetEnvironment(simulator)
             drawable.addPresentedHandler { [weak self] presentedDrawable in
                 let t = presentedDrawable.presentedTime
                 guard t > 0 else { return }
-                ring.recordPresented(token: timingToken, time: t, expectedVsyncMs: expectedVsyncMs)
+                ring.recordPresented(
+                    token: timingToken,
+                    time: t,
+                    expectedVsyncMs: expectedVsyncMs,
+                    isIdleFinalFrame: isIdleFinalFrame
+                )
                 if let presentedCb {
                     DispatchQueue.main.async {
                         guard let self else { return }
                         let prev = self.lastPresentedHostTime
-                        self.lastPresentedHostTime = t
+                        self.lastPresentedHostTime = isIdleFinalFrame ? 0 : t
                         if prev > 0 && t > prev {
                             presentedCb((t - prev) * 1000.0)
                         }
@@ -710,10 +724,15 @@ public final class MetalRenderer {
             }
             #else
             let now = CACurrentMediaTime()
-            ring.recordPresented(token: timingToken, time: now, expectedVsyncMs: expectedVsyncMs)
+            ring.recordPresented(
+                token: timingToken,
+                time: now,
+                expectedVsyncMs: expectedVsyncMs,
+                isIdleFinalFrame: isIdleFinalFrame
+            )
             if let presentedCb {
                 let prev = self.lastPresentedHostTime
-                self.lastPresentedHostTime = now
+                self.lastPresentedHostTime = isIdleFinalFrame ? 0 : now
                 if prev > 0 && now > prev {
                     presentedCb((now - prev) * 1000.0)
                 }
@@ -1526,9 +1545,16 @@ public final class MetalRenderer {
 
     // MARK: - Triple-Buffered GPU Ring Upload & Encoding
 
+    private struct UIBatchRun {
+        let offset: Int
+        let count: Int
+        let isSolidMode0: Bool
+    }
+
     private struct LayerRange {
         let uiOffset: Int
         let uiCount: Int
+        let uiRuns: [UIBatchRun]
         let textOffset: Int
         let textCount: Int
         let textPageRuns: [TextPageRun]
@@ -1633,6 +1659,25 @@ public final class MetalRenderer {
             let uStart = uiCursor
             uiCursor += uCount
 
+            var uiRuns: [UIBatchRun] = []
+            if uCount > 0 {
+                if allowFastSolidUIPath {
+                    var runStart = 0
+                    var runIsSolid = abs(uis[0].params0.z) < 0.25
+                    for i in 1..<uCount {
+                        let solid = abs(uis[i].params0.z) < 0.25
+                        if solid != runIsSolid {
+                            uiRuns.append(UIBatchRun(offset: uStart + runStart, count: i - runStart, isSolidMode0: runIsSolid))
+                            runStart = i
+                            runIsSolid = solid
+                        }
+                    }
+                    uiRuns.append(UIBatchRun(offset: uStart + runStart, count: uCount - runStart, isSolidMode0: runIsSolid))
+                } else {
+                    uiRuns.append(UIBatchRun(offset: uStart, count: uCount, isSolidMode0: false))
+                }
+            }
+
             let txts = ctx.layerText[idx]
             let availText = max(0, textCap - textCursor)
             let tCount = (min(txts.count, availText) / 6) * 6
@@ -1667,8 +1712,9 @@ public final class MetalRenderer {
                 }
             }
 
-            ranges.append(LayerRange(uiOffset: uStart, uiCount: uCount, textOffset: tStart, textCount: tCount, textPageRuns: pageRuns))
+            ranges.append(LayerRange(uiOffset: uStart, uiCount: uCount, uiRuns: uiRuns, textOffset: tStart, textCount: tCount, textPageRuns: pageRuns))
         }
+        lastSolidFastPathDrawCount = 0
         return ranges
     }
 
@@ -1700,13 +1746,34 @@ public final class MetalRenderer {
                 blurMaxUV: blurMaxUV,
                 sceneMaxUV: sceneMaxUV
             )
-            enc.setRenderPipelineState(pipelines.uiPipeline)
-            enc.setVertexBuffer(uiBuffers[slot], offset: r.uiOffset * MemoryLayout<UIInstanceGPU>.stride, index: 0)
+            let uiStride = MemoryLayout<UIInstanceGPU>.stride
+            var boundMode: Int = -1 // 0 = solid fast path, 1 = full uiSurfacePipeline
+            var boundSurfaceTextures = false
             enc.setVertexBytes(&passU, length: MemoryLayout<UIPassUniformsGPU>.stride, index: 1)
-            enc.setFragmentTexture(blurTex, index: 0)
-            enc.setFragmentTexture(sceneTex, index: 1)
-            enc.setFragmentBytes(&passU, length: MemoryLayout<UIPassUniformsGPU>.stride, index: 0)
-            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: r.uiCount)
+            for run in r.uiRuns where run.count > 0 {
+                if run.isSolidMode0 {
+                    if boundMode != 0 {
+                        enc.setRenderPipelineState(pipelines.uiSolidPipeline)
+                        boundMode = 0
+                    }
+                    enc.setVertexBuffer(uiBuffers[slot], offset: run.offset * uiStride, index: 0)
+                    enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: run.count)
+                    lastSolidFastPathDrawCount += 1
+                } else {
+                    if boundMode != 1 {
+                        enc.setRenderPipelineState(pipelines.uiPipeline)
+                        if !boundSurfaceTextures {
+                            enc.setFragmentTexture(blurTex, index: 0)
+                            enc.setFragmentTexture(sceneTex, index: 1)
+                            enc.setFragmentBytes(&passU, length: MemoryLayout<UIPassUniformsGPU>.stride, index: 0)
+                            boundSurfaceTextures = true
+                        }
+                        boundMode = 1
+                    }
+                    enc.setVertexBuffer(uiBuffers[slot], offset: run.offset * uiStride, index: 0)
+                    enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: run.count)
+                }
+            }
         }
         if layerIndex < ctx.imageQuads.count && !ctx.imageQuads[layerIndex].isEmpty {
             let quads = ctx.imageQuads[layerIndex]
@@ -1875,6 +1942,7 @@ public final class MetalRenderer {
                         intensity: pocket.intensity,
                         isLightMode: lightMode,
                         topYPt: pocket.topInsetPt,
+                        edgeFeatherPx: pocket.horizontalFeatherPt * s,
                         tintColor: pocket.tintColor
                     )
                     enc.setRenderPipelineState(pipelines.scrollEdgePocketPipeline)

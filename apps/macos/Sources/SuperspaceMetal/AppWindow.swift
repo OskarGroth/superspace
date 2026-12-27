@@ -4193,6 +4193,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 self.displayLink?.isPaused = true
                 self.state.isDisplaySuspended = true
                 self.pendingDrawableDrainSkip = false
+                self.renderer.timingRing.resetPresentedBaseline()
                 self.ensureCaretBlinkTimerState()
                 self.cancelIdleMemoryReclaim()
                 self.endAppNapOptOut()
@@ -4213,6 +4214,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             self.displayLink?.isPaused = true
             self.state.isDisplaySuspended = true
             self.pendingDrawableDrainSkip = false
+            self.renderer.timingRing.resetPresentedBaseline()
             self.caretBlinkTimer?.invalidate()
             self.caretBlinkTimer = nil
             self.cancelIdleMemoryReclaim()
@@ -4344,6 +4346,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         displayLink?.isPaused = true
         state.isDisplaySuspended = true
         pendingDrawableDrainSkip = false
+        renderer.timingRing.resetPresentedBaseline()
         caretBlinkTimer?.invalidate()
         caretBlinkTimer = nil
         cancelIdleMemoryReclaim()
@@ -5234,7 +5237,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             scale: Float(scale),
             useNativeOverlayComposer: false,
             appWindowProvider: appWindowBridge,
-            selectionDragUpdatePt: didAutoScrollSelection ? lastTextSelectionDragPt : nil
+            selectionDragUpdatePt: didAutoScrollSelection ? lastTextSelectionDragPt : nil,
+            publishScene: false
         )
         // Bounded 1-pass reflow convergence when resizing or wrapping changes multi-line composer height,
         // so the capsule & chat viewport never present a 1-frame stale height.
@@ -5247,63 +5251,24 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 scale: Float(scale),
                 useNativeOverlayComposer: false,
                 appWindowProvider: appWindowBridge,
-                selectionDragUpdatePt: didAutoScrollSelection ? lastTextSelectionDragPt : nil
+                selectionDragUpdatePt: didAutoScrollSelection ? lastTextSelectionDragPt : nil,
+                publishScene: false
             )
-        }
-        if state.companionSlots.contains(.swiftui) {
-            syncSwiftUISizeAndAppearance()
         }
         if didAutoScrollSelection {
             renderer.selection.updateSelection(at: lastTextSelectionDragPt, atlas: renderer.atlas)
         }
 
-        // Sync layout-derived scroll bounds, pure-Metal composer metrics & OS Space / Ambient click-through BEFORE GPU encode
+        // Sync layout-derived scroll bounds & pure-Metal composer metrics BEFORE GPU encode.
+        // Strictly defer `commitPresentedScene`, AX notifications, interactive geometry publication
+        // (`spaceSurfaceController`, desktop self-immunity), and SwiftUI preview sizing until `presented == true`
+        // so skipped frames never cause ghost-click, click-through, or AX desync (ZeroKit v0.3.0).
         state.applyScrollMetrics(from: scene)
         let curFocusedSecondary = activeFocusedSecondaryFieldID()
-        accessibilityBridge.syncNotifications(for: scene)
         ensureCaretBlinkTimerState()
         if state.composerFocused != lastAXComposerFocused {
             lastAXComposerFocused = state.composerFocused
             state.noteComposerFocusChanged(focused: state.composerFocused)
-        }
-        let curComposerText = state.composerEditor.text
-        if curComposerText != lastAXComposerText {
-            let prevComposerText = lastAXComposerText
-            lastAXComposerText = curComposerText
-            accessibilityBridge.postComposerValueChanged()
-            state.noteComposerTyping(
-                text: curComposerText,
-                caretUTF16: state.composerEditor.selectedNSRange.location,
-                previousText: prevComposerText
-            )
-        }
-        let curComposerSel = state.composerEditor.selectedNSRange
-        if curComposerSel != lastAXComposerSelection {
-            lastAXComposerSelection = curComposerSel
-            accessibilityBridge.postComposerSelectionChanged()
-        }
-        // Lightweight secondary field AX notifications (strictly never leak plaintext for secure pairHostCode!)
-        if let fid = curFocusedSecondary, fid != .pairHostCode {
-            let snap = secondaryEditorSnapshot(for: fid)
-            if lastAXSecondaryFieldId != fid {
-                lastAXSecondaryFieldId = fid
-                lastAXSecondaryText = snap.text
-                lastAXSecondarySelection = snap.selectedNSRange
-            } else {
-                if snap.text != lastAXSecondaryText {
-                    lastAXSecondaryText = snap.text
-                    accessibilityBridge.postSecondaryFieldValueChanged(fid)
-                }
-                let sel = snap.selectedNSRange
-                if sel != lastAXSecondarySelection {
-                    lastAXSecondarySelection = sel
-                    accessibilityBridge.postSecondaryFieldSelectionChanged(fid)
-                }
-            }
-        } else if lastAXSecondaryFieldId != nil {
-            lastAXSecondaryFieldId = nil
-            lastAXSecondaryText = ""
-            lastAXSecondarySelection = NSRange(location: 0, length: 0)
         }
         // Invalidate IME candidate window coordinates if active marked field rect moved (scroll / layout shift)
         if hasMarkedText() {
@@ -5326,8 +5291,6 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             metalLayer.isOpaque = wantOpaque
             CATransaction.commit()
         }
-        spaceSurfaceController.sync(state: state, scene: scene, inHarnessMode: inHarnessMode)
-        refreshDesktopSelfImmunityCacheOnMain(scene: scene)
         desktopCalloutOverlay.setLightMode(state.lightModeTarget)
         desktopAriCursor.setLightMode(state.lightModeTarget)
         desktopInkOverlay.setLightMode(state.lightModeTarget)
@@ -5351,6 +5314,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             }
             return 8.333
         }()
+        let willSuspendTo0Hz = !inHarnessMode && !pinchActive && !isWindowLiveResizing && !inLiveResize && !didAutoScrollSelection && state.canSuspendTo0Hz
         var drawableWaitMs: Double = 0
         let presented: Bool = autoreleasepool {
             let tDrawable0 = CACurrentMediaTime()
@@ -5364,8 +5328,62 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 appWindowProvider: appWindowBridge,
                 presentsWithTransaction: synchronousTransaction,
                 drawableWaitMs: drawableWaitMs,
-                expectedVsyncMs: expectedVsyncMs
+                expectedVsyncMs: expectedVsyncMs,
+                isIdleFinalFrame: willSuspendTo0Hz
             )
+        }
+
+        if presented {
+            renderer.commitPresentedScene(scene)
+            if state.companionSlots.contains(.swiftui) {
+                syncSwiftUISizeAndAppearance()
+            }
+            spaceSurfaceController.sync(state: state, scene: scene, inHarnessMode: inHarnessMode)
+            refreshDesktopSelfImmunityCacheOnMain(scene: scene)
+            accessibilityBridge.syncNotifications(for: scene)
+
+            let curComposerText = state.composerEditor.text
+            if curComposerText != lastAXComposerText {
+                let prevComposerText = lastAXComposerText
+                lastAXComposerText = curComposerText
+                accessibilityBridge.postComposerValueChanged()
+                state.noteComposerTyping(
+                    text: curComposerText,
+                    caretUTF16: state.composerEditor.selectedNSRange.location,
+                    previousText: prevComposerText
+                )
+            }
+            let curComposerSel = state.composerEditor.selectedNSRange
+            if curComposerSel != lastAXComposerSelection {
+                lastAXComposerSelection = curComposerSel
+                accessibilityBridge.postComposerSelectionChanged()
+            }
+            // Lightweight secondary field AX notifications (strictly never leak plaintext for secure pairHostCode!)
+            if let fid = curFocusedSecondary, fid != .pairHostCode {
+                let snap = secondaryEditorSnapshot(for: fid)
+                if lastAXSecondaryFieldId != fid {
+                    lastAXSecondaryFieldId = fid
+                    lastAXSecondaryText = snap.text
+                    lastAXSecondarySelection = snap.selectedNSRange
+                } else {
+                    if snap.text != lastAXSecondaryText {
+                        lastAXSecondaryText = snap.text
+                        accessibilityBridge.postSecondaryFieldValueChanged(fid)
+                    }
+                    let sel = snap.selectedNSRange
+                    if sel != lastAXSecondarySelection {
+                        lastAXSecondarySelection = sel
+                        accessibilityBridge.postSecondaryFieldSelectionChanged(fid)
+                    }
+                }
+            } else if lastAXSecondaryFieldId != nil {
+                lastAXSecondaryFieldId = nil
+                lastAXSecondaryText = ""
+                lastAXSecondarySelection = NSRange(location: 0, length: 0)
+            }
+        } else {
+            // Keep dirty so the next vsync retries presentation instead of stalling on a stale frame.
+            state.markDirty()
         }
 
         // Drawable-queue drain recovery: if `nextDrawable()` stalled > 0.5*vsync while frame work
@@ -5396,9 +5414,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
         frameIndex += 1
 
-        // True damage-driven 0Hz idle suspension when settled and calm
-        // Keep displayLink awake during active live resize, pinch, or moving edge auto-scroll.
-        if !inHarnessMode && !pinchActive && !isWindowLiveResizing && !inLiveResize && !didAutoScrollSelection && state.canSuspendTo0Hz {
+        // True damage-driven 0Hz idle suspension when settled and calm (strictly gated on `presented == true`).
+        if presented && willSuspendTo0Hz {
             displayLink?.isPaused = true
             state.isDisplaySuspended = true
             pendingDrawableDrainSkip = false

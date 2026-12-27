@@ -114,6 +114,7 @@ public struct ScrollEdgePocketConfig: Equatable, Sendable {
     public var barHeightPt: Float
     public var pocketExtentPt: Float
     public var maskSigmaPt: Float
+    public var horizontalFeatherPt: Float
     public var intensity: Float
     public var tintColor: SIMD4<Float>
 
@@ -124,6 +125,7 @@ public struct ScrollEdgePocketConfig: Equatable, Sendable {
         barHeightPt: Float = 44.0,
         pocketExtentPt: Float = 84.0,
         maskSigmaPt: Float = 18.0,
+        horizontalFeatherPt: Float = 16.0,
         intensity: Float = 1.0,
         tintColor: SIMD4<Float>
     ) {
@@ -133,6 +135,7 @@ public struct ScrollEdgePocketConfig: Equatable, Sendable {
         self.barHeightPt = barHeightPt
         self.pocketExtentPt = pocketExtentPt
         self.maskSigmaPt = maskSigmaPt
+        self.horizontalFeatherPt = max(0, horizontalFeatherPt)
         self.intensity = intensity
         self.tintColor = tintColor
     }

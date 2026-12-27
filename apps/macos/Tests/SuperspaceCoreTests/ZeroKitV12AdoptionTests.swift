@@ -1,0 +1,262 @@
+import XCTest
+import Metal
+import simd
+import ZeroKitCore
+import ZeroKitTestKit
+@testable import SuperspaceCore
+
+final class ZeroKitV12AdoptionTests: XCTestCase {
+
+    private final class StubWebProvider: WebTextureProvider {
+        var latestTexture: MTLTexture? = nil
+        var isAvailable: Bool = false
+        var isRunning: Bool = false
+        var frameCount: UInt64 = 0
+        var statusNote: String = ""
+    }
+
+    private final class StubTerminalProvider: TerminalSurfaceProvider {
+        let emulator = TerminalEmulator(cols: 80, rows: 24, maxScrollback: 200)
+        var isRunning: Bool = false
+        var title: String = "Terminal"
+        func snapshot() -> TerminalSnapshot { emulator.snapshot() }
+        func resize(cols: Int, rows: Int) { emulator.resize(cols: cols, rows: rows) }
+        func extractCommandOutput(blockId: UInt64, maxLines: Int) -> String? { nil }
+        func formatAskAgentDraft(blockId: UInt64) -> String? { nil }
+    }
+
+    private func makeTestRenderer(device: MTLDevice) throws -> MetalRenderer {
+        try MetalRenderer(device: device, webProvider: StubWebProvider(), terminalProvider: StubTerminalProvider())
+    }
+
+    // MARK: - 1. IEEE-Safe -fno-fast-math + Bitwise zkSanitize4 (.rgba32Float GPU ShaderProbe)
+
+    func testZeroKitShaderProbeVerifiesZkSanitize4NeutralizesNaNAndInfInBlurPyramid() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+
+        // Verify precompiled -fno-fast-math .metallib matches current MetalShaderSource FNV-1a hash
+        let pipelines = try MetalPipelineLibrary.makeIsolatedForTesting(device: device)
+        XCTAssertTrue(
+            pipelines.precompiledMetallibLoaded,
+            "SuperspaceCompiledShaders.swift must be up to date with MetalShaderSource.source"
+        )
+
+        // Create an 8x8 .rgba16Float source texture poisoned with NaN and +Inf in the top-left 2x2 corner
+        let texSize = 8
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba16Float,
+            width: texSize,
+            height: texSize,
+            mipmapped: false
+        )
+        desc.usage = [.shaderRead]
+        desc.storageMode = .shared
+        let poisonedTex = try XCTUnwrap(device.makeTexture(descriptor: desc))
+        var halfPixels = [UInt16](repeating: 0, count: texSize * texSize * 4)
+        let f16Half: UInt16 = 0x3800 // 0.5
+        let f16One: UInt16 = 0x3C00  // 1.0
+        let f16NaN: UInt16 = 0x7E00  // qNaN
+        let f16Inf: UInt16 = 0x7C00  // +Inf
+        for y in 0..<texSize {
+            for x in 0..<texSize {
+                let base = (y * texSize + x) * 4
+                if x < 2 && y < 2 {
+                    halfPixels[base + 0] = f16NaN
+                    halfPixels[base + 1] = f16Inf
+                    halfPixels[base + 2] = f16NaN
+                    halfPixels[base + 3] = f16One
+                } else {
+                    halfPixels[base + 0] = f16Half
+                    halfPixels[base + 1] = f16Half
+                    halfPixels[base + 2] = f16Half
+                    halfPixels[base + 3] = f16One
+                }
+            }
+        }
+        halfPixels.withUnsafeBytes { raw in
+            poisonedTex.replace(
+                region: MTLRegionMake2D(0, 0, texSize, texSize),
+                mipmapLevel: 0,
+                withBytes: raw.baseAddress!,
+                bytesPerRow: texSize * 4 * MemoryLayout<UInt16>.stride
+            )
+        }
+
+        // Probe Superspace's canonical `appleBlurCopyFragment` & `appleBlurDownsampleFragment` directly via ZeroKitShaderProbe!
+        // (`FullscreenOut` matches `_ZKProbeVertexOut` 1:1: `float4 position [[position]]; float2 uv;`)
+        let probe = try ShaderProbe(device: device)
+        struct ProbeBlurUniforms {
+            var texelSize: SIMD2<Float>
+            var offset: Float
+            var pad: Float
+            var maxUV: SIMD2<Float>
+        }
+        let inv = Float(1.0 / Double(texSize))
+        let blurU = ProbeBlurUniforms(texelSize: SIMD2<Float>(inv, inv), offset: 1.0, pad: 0.0, maxUV: SIMD2<Float>(1.0, 1.0))
+
+        let copyOut = try probe.evaluate(
+            mslSource: MetalShaderSource.source,
+            fragmentFunction: "appleBlurCopyFragment",
+            width: texSize,
+            height: texSize,
+            uniforms: blurU,
+            textures: [poisonedTex]
+        )
+        XCTAssertEqual(copyOut.count, texSize * texSize)
+        for px in copyOut {
+            XCTAssertTrue(px.x.isFinite && px.y.isFinite && px.z.isFinite && px.w.isFinite, "appleBlurCopyFragment leaked non-finite value: \(px)")
+        }
+        XCTAssertGreaterThan(copyOut.map(\.x).max() ?? 0, 0.35)
+
+        let downOut = try probe.evaluate(
+            mslSource: MetalShaderSource.source,
+            fragmentFunction: "appleBlurDownsampleFragment",
+            width: texSize,
+            height: texSize,
+            uniforms: blurU,
+            textures: [poisonedTex]
+        )
+        XCTAssertEqual(downOut.count, texSize * texSize)
+        for px in downOut {
+            XCTAssertTrue(px.x.isFinite && px.y.isFinite && px.z.isFinite && px.w.isFinite, "appleBlurDownsampleFragment leaked non-finite value: \(px)")
+        }
+        // Clean region must still retain bright luminance after sanitizing poisoned neighbors
+        XCTAssertGreaterThan(downOut.map(\.x).max() ?? 0, 0.20)
+    }
+
+    // MARK: - 2. Specialized Zero-Texture `uiSolidPipeline` Parity (ZeroKitPixelOracle)
+
+    func testUISolidPipelineFastPathMatchesUISurfaceFragmentBitForBit() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let renderer = try makeTestRenderer(device: device)
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: true)
+        state.populateOfflineFallbackIfEmpty()
+
+        for isLight in [false, true] {
+            state.setLightMode(isLight, immediate: true)
+            let scene = renderer.prepareScene(
+                state: state,
+                windowW: 640,
+                windowH: 480,
+                scale: 2.0,
+                useNativeOverlayComposer: false,
+                publishScene: false
+            )
+
+            renderer.allowFastSolidUIPath = true
+            let fastResult = try XCTUnwrap(renderer.encodeOffscreenDisplayP3(scene: scene, state: state))
+            XCTAssertGreaterThan(renderer.lastSolidFastPathDrawCount, 0, "Mode 0 solid UI batches must dispatch to uiSolidPipeline")
+
+            renderer.allowFastSolidUIPath = false
+            let generalResult = try XCTUnwrap(renderer.encodeOffscreenDisplayP3(scene: scene, state: state))
+            XCTAssertEqual(renderer.lastSolidFastPathDrawCount, 0, "Disabling fast path must route all UI draws through uiSurfacePipeline")
+
+            let mae = try XCTUnwrap(PixelOracle.meanAbsoluteError(between: fastResult.image, and: generalResult.image))
+            XCTAssertEqual(mae, 0.0, "uiSolidPipeline must be bit-for-bit identical to uiSurfaceFragment (light=\(isLight))")
+        }
+    }
+
+    // MARK: - 3. ScrollEdgePocket Horizontal Feather Uniform Parity
+
+    func testScrollEdgePocketHorizontalFeatherProducesSmoothEdgeTransition() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let renderer = try makeTestRenderer(device: device)
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: true)
+        state.populateOfflineFallbackIfEmpty()
+        state.threadScrollY = 180.0
+        state.scrollSpring.snap(to: 180.0)
+
+        let scene = renderer.prepareScene(
+            state: state,
+            windowW: 820,
+            windowH: 520,
+            scale: 2.0,
+            useNativeOverlayComposer: false,
+            publishScene: false
+        )
+        let pocket = try XCTUnwrap(scene.scrollEdgePocket)
+        XCTAssertEqual(pocket.horizontalFeatherPt, 16.0, accuracy: 0.01)
+
+        // Encode cleanly with feathered pocket and verify non-blank Display P3 image
+        let rendered = try XCTUnwrap(renderer.encodeOffscreenDisplayP3(scene: scene, state: state))
+        XCTAssertEqual(rendered.image.width, 1640)
+        XCTAssertEqual(rendered.image.height, 1040)
+        XCTAssertGreaterThan(PixelOracle.averageLuminance(in: rendered.image), 0.005)
+    }
+
+    // MARK: - 4. Hardened FrameTimingRing (Missed Refresh Accounting + Idle Final Frame Reset)
+
+    func testFrameTimingRingMissedRefreshAccountingAndIdleFinalFrameReset() {
+        let ring = SuperspaceCore.FrameTimingRing(capacity: 32)
+        let vsync120 = 1000.0 / 120.0 // 8.3333 ms
+
+        let t0 = ring.beginFrameSlot()
+        ring.recordPresented(token: t0, time: 100.000, expectedVsyncMs: vsync120)
+        XCTAssertEqual(ring.summary().droppedFrames, 0)
+
+        // Exact 120 Hz step -> 0 drops
+        let t1 = ring.beginFrameSlot()
+        ring.recordPresented(token: t1, time: 100.008333, expectedVsyncMs: vsync120)
+        XCTAssertEqual(ring.summary().droppedFrames, 0)
+
+        // 2-refresh interval (16.666 ms) -> 1 missed refresh
+        let t2 = ring.beginFrameSlot()
+        ring.recordPresented(token: t2, time: 100.025000, expectedVsyncMs: vsync120)
+        XCTAssertEqual(ring.summary().droppedFrames, 1)
+
+        // 3-refresh interval (25.0 ms) -> 2 additional missed refreshes (total 3)
+        let t3 = ring.beginFrameSlot()
+        ring.recordPresented(token: t3, time: 100.050000, expectedVsyncMs: vsync120)
+        XCTAssertEqual(ring.summary().droppedFrames, 3)
+
+        // NaN, Inf, and out-of-order callbacks must be rejected without corrupting baseline or drops
+        let tBad = ring.beginFrameSlot()
+        ring.recordPresented(token: tBad, time: .nan, expectedVsyncMs: vsync120)
+        ring.recordPresented(token: tBad, time: .infinity, expectedVsyncMs: vsync120)
+        ring.recordPresented(token: tBad, time: 100.010, expectedVsyncMs: vsync120)
+        XCTAssertEqual(ring.summary().droppedFrames, 3)
+
+        // Idle final frame resets presentation baseline AND rejects a delayed older callback
+        // arriving out of order (`idle-final -> delayed older frame -> wake`) so 0 phantom drops occur!
+        let tDelayedOlder = ring.beginFrameSlot()
+        let tIdle = ring.beginFrameSlot()
+        ring.recordPresented(token: tIdle, time: 100.058333, expectedVsyncMs: vsync120, isIdleFinalFrame: true)
+        ring.recordPresented(token: tDelayedOlder, time: 100.054000, expectedVsyncMs: vsync120)
+        let tWake = ring.beginFrameSlot()
+        ring.recordPresented(token: tWake, time: 105.058333, expectedVsyncMs: vsync120)
+        XCTAssertEqual(ring.summary().droppedFrames, 3, "Waking after idle-final + delayed older callback must not log bogus drops")
+
+        // Reset clears counters and rejects both stale presentations AND stale GPU completions from leaking into drained metrics
+        let stale = ring.beginFrameSlot()
+        ring.reset()
+        XCTAssertEqual(ring.summary().sampleCount, 0)
+        XCTAssertEqual(ring.summary().droppedFrames, 0)
+        ring.recordPresented(token: stale, time: 106.0, expectedVsyncMs: vsync120)
+        ring.recordCompletedGpu(token: stale, gpuMs: 4.2)
+        let drained = ring.drainPendingMetrics()
+        XCTAssertTrue(drained.gpuTimesMs.isEmpty, "Stale GPU completion after reset() must not contaminate producer queue")
+        XCTAssertEqual(ring.summary().droppedFrames, 0)
+    }
+
+    // MARK: - 5. ZeroKitCore v1.2 + 7082d84 SwiftPM Integration Smoke
+
+    func testZeroKitCoreLatestMainPrimitivesWorkCleanlyAlongsideSuperspaceCore() {
+        let darkGlass = ZeroKitCore.SurfaceMaterial.liquidGlass(isLight: false)
+        let lightGlass = ZeroKitCore.SurfaceMaterial.liquidGlass(isLight: true)
+        let midGlass = ZeroKitCore.SurfaceMaterial.lerp(darkGlass, lightGlass, t: 0.5)
+        XCTAssertGreaterThan(midGlass.blurRadiusPt, 0)
+
+        var list = ZeroKitCore.VirtualListLayout()
+        list.rebuild(heights: [40, 40, 40, 40], spacing: 4)
+        XCTAssertEqual(list.totalHeight, 172, accuracy: 0.01)
+        list.updateHeight(at: 1, to: 100)
+        XCTAssertEqual(list.totalHeight, 232, accuracy: 0.01)
+        XCTAssertEqual(list.topY(for: 2), 148, accuracy: 0.01)
+    }
+}

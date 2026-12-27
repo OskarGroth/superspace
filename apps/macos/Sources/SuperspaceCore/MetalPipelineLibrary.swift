@@ -50,6 +50,8 @@ public struct ScrollEdgePocketUniformsGPU: Sendable {
     public var intensity: Float
     public var isLightMode: Float
     public var topYPt: Float
+    public var edgeFeatherPx: Float
+    public var pad0: Float
     public var tintColor: SIMD4<Float>
 
     public init(
@@ -62,6 +64,7 @@ public struct ScrollEdgePocketUniformsGPU: Sendable {
         intensity: Float,
         isLightMode: Float,
         topYPt: Float = 0.0,
+        edgeFeatherPx: Float = 0.0,
         tintColor: SIMD4<Float>
     ) {
         self.resolution = resolution
@@ -73,6 +76,8 @@ public struct ScrollEdgePocketUniformsGPU: Sendable {
         self.intensity = intensity
         self.isLightMode = isLightMode
         self.topYPt = topYPt
+        self.edgeFeatherPx = edgeFeatherPx
+        self.pad0 = 0.0
         self.tintColor = tintColor
     }
 }
@@ -129,7 +134,10 @@ public final class FrameTimingRing: @unchecked Sendable {
     private var writeIndex: Int = 0
     private var count: Int = 0
     private var nextGeneration: UInt64 = 1
+    private var minValidGeneration: UInt64 = 1
     private var lastPresentedTime: CFTimeInterval = 0
+    private var lastMonotonicWatermark: CFTimeInterval = 0
+    private var totalDropped: Int = 0
 
     // Double-buffered producer/consumer queues swapped under lock (zero heap allocation inside NSLock).
     private var producerPresentedIntervalsMs: [Double] = []
@@ -192,52 +200,122 @@ public final class FrameTimingRing: @unchecked Sendable {
     }
 
     public func recordCompletedGpu(token: FrameTimingSlotToken? = nil, gpuMs: Double) {
-        guard gpuMs > 0 else { return }
+        guard gpuMs.isFinite && gpuMs > 0 else { return }
         lock.lock()
-        if let token, token.slotIndex < samples.count, samples[token.slotIndex].generation == token.generation {
+        defer { lock.unlock() }
+        if let token {
+            guard token.generation >= minValidGeneration,
+                  token.slotIndex < samples.count,
+                  samples[token.slotIndex].generation == token.generation else {
+                return
+            }
             samples[token.slotIndex].gpuMs = gpuMs
-        } else if token == nil, count > 0 {
+        } else if count > 0 {
             let prevIdx = (writeIndex + samples.count - 1) % samples.count
             samples[prevIdx].gpuMs = gpuMs
         }
         if producerGpuTimesMs.count < 128 {
             producerGpuTimesMs.append(gpuMs)
         }
-        lock.unlock()
     }
 
+    /// Records a monotonic presentation timestamp onto the exact generation-checked submission slot
+    /// (ZeroKit v1.0.0 missed-refresh-interval accounting: finite/monotonic guards, stale-token rejection
+    /// before mutating `lastPresentedTime`, and `floor(dt / vsync - 0.5)` saturating drop accumulation).
     public func recordPresented(
         token: FrameTimingSlotToken? = nil,
         time: CFTimeInterval,
-        expectedVsyncMs: Double = 8.333
+        expectedVsyncMs: Double = 8.333,
+        isIdleFinalFrame: Bool = false
     ) {
-        guard time > 0 else { return }
+        guard time.isFinite && time > 0 else { return }
+        let safeVsync = (expectedVsyncMs.isFinite && expectedVsyncMs >= 1.0) ? expectedVsyncMs : 8.333
         lock.lock()
         defer { lock.unlock() }
+
+        // Reject stale/post-reset/pre-idle tokens BEFORE mutating `lastPresentedTime` or `totalDropped`.
+        let targetIdx: Int?
+        if let token {
+            guard token.generation >= minValidGeneration,
+                  token.slotIndex < samples.count,
+                  samples[token.slotIndex].generation == token.generation else {
+                return
+            }
+            targetIdx = token.slotIndex
+        } else if count > 0 {
+            targetIdx = (writeIndex + samples.count - 1) % samples.count
+        } else {
+            targetIdx = nil
+        }
+
+        // Preserve strict monotonicity across baseline resets so a delayed older callback arriving
+        // after an idle-final frame or suspension reset can never re-establish an obsolete baseline!
+        if lastMonotonicWatermark > 0 && time <= lastMonotonicWatermark {
+            return
+        }
+
         if lastPresentedTime > 0 {
             let deltaMs = (time - lastPresentedTime) * 1000.0
-            if deltaMs > 0.5 && deltaMs < 250.0 {
-                let thresholdMs = max(4.0, expectedVsyncMs * 1.65)
-                let isDrop = deltaMs > thresholdMs
-                if let token, token.slotIndex < samples.count, samples[token.slotIndex].generation == token.generation {
-                    samples[token.slotIndex].presentedIntervalMs = deltaMs
-                    samples[token.slotIndex].dropped = isDrop
-                } else if token == nil, count > 0 {
-                    let prevIdx = (writeIndex + samples.count - 1) % samples.count
-                    samples[prevIdx].presentedIntervalMs = deltaMs
-                    samples[prevIdx].dropped = isDrop
+            if deltaMs.isFinite && deltaMs > 0.5 {
+                let missed: Int
+                if deltaMs >= (safeVsync * 1.5 - 1e-6) {
+                    let rawMissed = floor((deltaMs / safeVsync) - 0.5 + 1e-9)
+                    if rawMissed.isFinite && rawMissed >= 1.0 {
+                        missed = Int(min(100_000.0, rawMissed))
+                    } else {
+                        missed = 1
+                    }
+                } else {
+                    missed = 0
                 }
-                if producerPresentedIntervalsMs.count < 128 {
+                if let idx = targetIdx {
+                    samples[idx].presentedIntervalMs = deltaMs
+                    samples[idx].dropped = (missed > 0)
+                }
+                if missed > 0 {
+                    totalDropped = min(Int.max - missed, totalDropped) + missed
+                }
+                if deltaMs < 250.0 && producerPresentedIntervalsMs.count < 128 {
                     producerPresentedIntervalsMs.append(deltaMs)
                 }
             }
         }
-        lastPresentedTime = time
+        lastMonotonicWatermark = max(lastMonotonicWatermark, time)
+        // On an intentional final frame before 0 Hz idle suspension, clear baseline and advance
+        // `minValidGeneration` past this frame so delayed older callbacks cannot restore a stale baseline!
+        if isIdleFinalFrame {
+            lastPresentedTime = 0
+            if let token {
+                minValidGeneration = max(minValidGeneration, token.generation &+ 1)
+            } else {
+                minValidGeneration = max(minValidGeneration, nextGeneration)
+            }
+        } else {
+            lastPresentedTime = time
+        }
     }
 
     public func resetPresentedBaseline() {
         lock.lock()
         lastPresentedTime = 0
+        minValidGeneration = max(minValidGeneration, nextGeneration)
+        lock.unlock()
+    }
+
+    /// Clears rolling samples, presentation baseline, and drop counters cleanly (e.g. at benchmark phase boundaries).
+    public func reset() {
+        lock.lock()
+        for i in 0..<samples.count {
+            samples[i] = FrameTimingSample()
+        }
+        writeIndex = 0
+        count = 0
+        lastPresentedTime = 0
+        lastMonotonicWatermark = 0
+        totalDropped = 0
+        minValidGeneration = max(minValidGeneration, nextGeneration)
+        producerPresentedIntervalsMs.removeAll(keepingCapacity: true)
+        producerGpuTimesMs.removeAll(keepingCapacity: true)
         lock.unlock()
     }
 
@@ -281,23 +359,22 @@ public final class FrameTimingRing: @unchecked Sendable {
         lock.lock()
         let n = count
         let snapshot = Array(samples.prefix(n))
+        let drops = totalDropped
         lock.unlock()
 
         var out = FrameTimingSummary()
         out.sampleCount = n
+        out.droppedFrames = drops
         guard n > 0 else { return out }
 
         var intervals: [Double] = []
         intervals.reserveCapacity(n)
         var maxWait: Double = 0
-        var windowDrops = 0
         for s in snapshot {
             if s.drawableWaitMs > maxWait { maxWait = s.drawableWaitMs }
             if s.presentedIntervalMs > 0.5 { intervals.append(s.presentedIntervalMs) }
-            if s.dropped { windowDrops += 1 }
         }
         out.maxDrawableWaitMs = maxWait
-        out.droppedFrames = windowDrops
         if !intervals.isEmpty {
             intervals.sort()
             func pct(_ p: Double) -> Double {
@@ -394,6 +471,10 @@ public final class MetalPipelineLibrary: @unchecked Sendable {
     public var uiPipeline: MTLRenderPipelineState {
         lazyPipeline(key: "ui", vertex: "uiSurfaceVertex", fragment: "uiSurfaceFragment", blending: true)
     }
+    /// Lean specialized zero-texture PSO for Mode 0 solid/translucent/border UI batches (ZeroKit v0.4.0).
+    public var uiSolidPipeline: MTLRenderPipelineState {
+        lazyPipeline(key: "uiSolid", vertex: "uiSurfaceVertex", fragment: "uiSolidFragment", blending: true)
+    }
     public var textPipeline: MTLRenderPipelineState {
         lazyPipeline(key: "text", vertex: "textVertex", fragment: "textFragment", blending: true)
     }
@@ -420,7 +501,12 @@ public final class MetalPipelineLibrary: @unchecked Sendable {
 
     private static func compileRuntimeLibrary(device: MTLDevice) throws -> MTLLibrary {
         let compileOpts = MTLCompileOptions()
-        compileOpts.fastMathEnabled = true
+        // IEEE-safe math so bitwise & finite NaN/Inf guards in .rgba16Float blur passes remain intact (ZeroKit v0.3.0).
+        if #available(macOS 15.0, iOS 18.0, *) {
+            compileOpts.mathMode = .safe
+        } else {
+            compileOpts.fastMathEnabled = false
+        }
         return try device.makeLibrary(source: MetalShaderSource.source, options: compileOpts)
     }
 

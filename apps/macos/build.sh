@@ -18,7 +18,7 @@ end = src.rindex('\n"""#')
 print(src[start:end])
 PY
 
-xcrun -sdk macosx metal -O2 -ffast-math -c "$TMP_MSL" -o "$TMP_AIR"
+xcrun -sdk macosx metal -O2 -fno-fast-math -c "$TMP_MSL" -o "$TMP_AIR"
 xcrun -sdk macosx metallib "$TMP_AIR" -o .build/release/Shaders.metallib
 
 echo "[3/4] Bundling shared visual sandbox renderer (osr-helper/visual-sandbox.mjs)..."
