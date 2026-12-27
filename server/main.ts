@@ -43,6 +43,7 @@ import {
 } from './simHost.ts';
 import { SANDBOX_PERMISSIONS_POLICY } from '../shared/visualSandbox.ts';
 import { computeChangesDiffDigest, digestReviewReply, ReviewCoordinator } from './review.ts';
+import { dispatchMentionsHttp, MentionCoordinator } from './mentions.ts';
 import { countFindingDisagreements } from './reviewFindings.ts';
 import { TerminalManager } from './terminal.ts';
 import { ThreadSwitchService } from './threadSwitch.ts';
@@ -452,6 +453,15 @@ function scheduleRoutinesBroadcast(): void {
     for (const res of listClients) send(res, 'routines_updated', raw);
   }, 50);
   routinesBroadcastTimer.unref();
+}
+
+function broadcastMentionsUpdated(ev: { sessionId: string; mentionId: string }): void {
+  const raw = JSON.stringify({
+    type: 'mentions_updated',
+    sessionId: ev.sessionId,
+    mentionId: ev.mentionId,
+  });
+  for (const res of listClients) send(res, 'mentions_updated', raw);
 }
 
 // Host-owned Multi-Agent Orchestration log & Constellation projection.
@@ -1293,13 +1303,19 @@ const liveChanged = (id: string) => {
     }
   }
   if (!hostStartupReady) return;
+  const isMentionChild = mentions.isMentionChildSession(id);
+  if (isMentionChild) {
+    mentions.onChildSessionUpdate(id);
+  }
   if (current?.phase === 'idle') {
     const meta = driver.meta(id);
     if (meta?.reviewOf) {
-      const turn = driver.lastTurn(id);
-      if (turn.at !== undefined) {
-        void reviews.recordAuditorCompletion(id).catch(() => {});
-        void goals.onAuditorTurnEnded(id, turn.reply ?? '').catch(() => {});
+      if (!isMentionChild) {
+        const turn = driver.lastTurn(id);
+        if (turn.at !== undefined) {
+          void reviews.recordAuditorCompletion(id).catch(() => {});
+          void goals.onAuditorTurnEnded(id, turn.reply ?? '').catch(() => {});
+        }
       }
     } else {
       void goals.onSessionIdle(id).catch(() => {});
@@ -1325,7 +1341,9 @@ const liveChanged = (id: string) => {
     driver.cancelHostApprovals(id, 'session_exited');
     const meta = driver.meta(id);
     if (meta?.reviewOf) {
-      goals.onAuditorExited(id);
+      if (!isMentionChild) {
+        goals.onAuditorExited(id);
+      }
     } else {
       // Standalone exited builders carrying an explicit durable Turn 1 / resume authorization OR queued
       // blind verification (`verifying` with no active auditor) must recover cleanly at startup!
@@ -1919,6 +1937,54 @@ const reviews = new ReviewCoordinator(driver, async (id, turn) => {
     isArchived: (sid) => archive.has(sid),
   };
 }, db);
+
+/** Inline cross-model @Mentions coordinator (strict read-only sticky sidekicks). */
+const mentions = new MentionCoordinator({
+  driver,
+  db,
+  loadSource: async (id) => {
+    const meta = driver.meta(id);
+    if (!meta) throw new DriveError(404, 'Session not found');
+    const usesItems = meta.backend === 'codex' || meta.backend === 'antigravity';
+    const loadEntries = async (): Promise<{ title: string; entries: Entry[] }> => {
+      if (usesItems) {
+        const [page, summary] = await Promise.all([
+          new CodexTranscript(driver.sessionDir(id), { pageSize: 200 }).load().catch(() => ({ entries: [] as Entry[] })),
+          readCodexSummary(driver.sessionDir(id)).catch(() => undefined),
+        ]);
+        return { title: meta.title || summary?.title || meta.firstPrompt || 'Session', entries: page.entries };
+      }
+      const path = await transcriptOf(id);
+      const [page, summary] = await Promise.all([
+        path && existsSync(path)
+          ? new Transcript(path, { pageSize: 200 }).load().catch(() => ({ entries: [] as Entry[] }))
+          : Promise.resolve({ entries: [] as Entry[] }),
+        path && existsSync(path) ? own.read(path).catch(() => undefined) : Promise.resolve(undefined),
+      ]);
+      return { title: meta.title || summary?.title || meta.firstPrompt || 'Session', entries: page.entries };
+    };
+    const [loaded, changes] = await Promise.all([
+      loadEntries(),
+      changesIn(meta.cwd).catch(() => undefined),
+    ]);
+    return {
+      title: loaded.title,
+      entries: loaded.entries,
+      changes,
+      isArchived: (sid) => archive.has(sid),
+    };
+  },
+  modelsForBackend: (backend, profile) => {
+    if (backend === 'codex') return driver.models('codex', profile) ?? DEFAULT_CODEX_MODELS;
+    if (backend === 'antigravity') return driver.models('antigravity') ?? DEFAULT_AGY_MODELS;
+    return driver.models('claude', profile) ?? DEFAULT_MODELS;
+  },
+  resolveProfile: (backend, requested) => {
+    if (!requested || !backendSupportsNamedProfiles(backend)) return undefined;
+    return profileOf({ profile: requested }, backend);
+  },
+  onUpdate: broadcastMentionsUpdated,
+});
 
 const goalPush = new GoalPushNotifier(push, db);
 
@@ -4261,6 +4327,21 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
   }
   const id = parts[2];
   if (parts[1] !== 'sessions' || !id || !SESSION_ID.test(id)) throw new DriveError(404, 'Not found');
+  if (parts[3] === 'mentions') {
+    const routed = await dispatchMentionsHttp({
+      coordinator: mentions,
+      hasSession: (sid) => driver.has(sid),
+      method: 'POST',
+      parts,
+      searchParams: new URLSearchParams(),
+      body,
+      actor: by,
+    });
+    if (routed) {
+      scheduleList(0);
+      return json(res, routed.body, routed.status);
+    }
+  }
   const action = parts.slice(3).join('/');
   if (action === 'fork') {
     // Asked again (the reply was lost): the copy that request made, whatever has changed since.
@@ -5875,6 +5956,17 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     }
     return;
   }
+  if (parts[3] === 'mentions' && parts.length === 4) {
+    const routed = await dispatchMentionsHttp({
+      coordinator: mentions,
+      hasSession: (sid) => driver.has(sid),
+      method: 'GET',
+      parts,
+      searchParams: url.searchParams,
+      actor: 'human',
+    });
+    if (routed) return json(res, routed.body, routed.status);
+  }
   if (parts[3] === 'review-info' && parts.length === 4 && driver.has(id)) {
     const meta = driver.meta(id);
     if (!meta?.reviewOf) return notFound(res);
@@ -6272,6 +6364,7 @@ attached = new Promise((r) => setTimeout(r, initDelay))
       }, 15 * 60_000);
       workArchiveTimer.unref();
       void backfillWorkProjectKeys(db, (sid) => driver.meta(sid)?.cwd).catch(() => {});
+      mentions.reconcileStaleRunning();
       routines.start();
     }
   });
@@ -6322,6 +6415,7 @@ if (previewProxy) {
     },
   );
   process.on('exit', () => {
+    mentions.dispose();
     routines.stop();
     tts.shutdown();
     terminals.closeAll();
@@ -6329,6 +6423,7 @@ if (previewProxy) {
   });
 } else {
   process.on('exit', () => {
+    mentions.dispose();
     routines.stop();
     tts.shutdown();
     terminals.closeAll();

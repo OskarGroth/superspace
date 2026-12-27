@@ -7,6 +7,7 @@ import type {
   FlowUnlinkedSession,
   FlowWorkItem,
   GoalRecord,
+  InlineMentionRecord,
   ParseRoutineScheduleResult,
   PermissionMode,
   RoutineRecord,
@@ -297,6 +298,51 @@ export async function fetchRoutineRunsApi(id: string, limit = 20): Promise<{ run
 }
 
 export const sessionPath = (id: string, action: string) => `/api/sessions/${encodeURIComponent(id)}/${action}`;
+
+// ---- Inline Cross-Model @Mentions API (`/api/sessions/:id/mentions*`) ------------------
+
+export async function fetchSessionMentionsApi(
+  sessionId: string,
+  opts: { includeDismissed?: boolean; signal?: AbortSignal } = {},
+): Promise<{ mentions: InlineMentionRecord[] }> {
+  const qs = opts.includeDismissed ? '?includeDismissed=1' : '?includeDismissed=0';
+  const res = await fetch(`${sessionPath(sessionId, 'mentions')}${qs}`, {
+    cache: 'no-store',
+    ...(opts.signal ? { signal: opts.signal } : {}),
+  });
+  if (res.status === 401) unpaired.set(true);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new ApiError(data?.error ?? `Could not load mentions (${res.status})`, res.status);
+  return data as { mentions: InlineMentionRecord[] };
+}
+
+export async function postSessionMentionsApi(
+  sessionId: string,
+  body: { text: string; profile?: string; clientId?: string; fresh?: boolean },
+): Promise<{ mentions: InlineMentionRecord[] }> {
+  return post<{ mentions: InlineMentionRecord[] }>(sessionPath(sessionId, 'mentions'), body);
+}
+
+export async function postForwardMentionApi(
+  sessionId: string,
+  mentionId: string,
+  body: { allowResume?: boolean; clientId?: string } = {},
+): Promise<{ mention: InlineMentionRecord; delivered: boolean }> {
+  return post<{ mention: InlineMentionRecord; delivered: boolean }>(
+    sessionPath(sessionId, `mentions/${encodeURIComponent(mentionId)}/forward`),
+    body,
+  );
+}
+
+export async function postDismissMentionApi(
+  sessionId: string,
+  mentionId: string,
+): Promise<{ mention: InlineMentionRecord }> {
+  return post<{ mention: InlineMentionRecord }>(
+    sessionPath(sessionId, `mentions/${encodeURIComponent(mentionId)}/dismiss`),
+    {},
+  );
+}
 
 /**
  * A client id per request content: asking again for the same thing (after a dropped reply,

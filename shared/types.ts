@@ -2499,3 +2499,30 @@ export interface UpdateRoutineRequest {
 export type ParseRoutineScheduleResult =
   | { ok: true; scheduleText: string; scheduleSpec: RoutineScheduleSpec; nextRunAt: number }
   | { ok: false; error: string };
+
+// ---- Inline Cross-Model @Mentions (Host MentionCoordinator + Sticky Sidekicks) ---------
+
+export const INLINE_MENTION_STATUSES = ['running', 'completed', 'failed', 'dismissed'] as const;
+export type InlineMentionStatus = (typeof INLINE_MENTION_STATUSES)[number];
+
+export interface InlineMentionRecord {
+  id: string;
+  parentSessionId: string;
+  childSessionId: string;
+  handle: string;
+  backend: BackendId;
+  profile?: string;
+  model?: string;
+  prompt: string;
+  rawInput: string;
+  replyToExcerpt?: string;
+  status: InlineMentionStatus;
+  replyText?: string;
+  error?: string;
+  reusedSession?: boolean;
+  forwardedAt?: number;
+  createdAt: number;
+  updatedAt: number;
+  finishedAt?: number;
+  dismissedAt?: number;
+}

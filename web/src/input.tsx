@@ -3,6 +3,7 @@
 
 import { createEffect, createSignal, For, onCleanup, Show } from 'solid-js';
 import type { Attachment, CommandOption } from '../../shared/types.ts';
+import { matchMentionQuery } from '../../shared/mentions.ts';
 
 export interface PendingFile extends Attachment {
   id: string;
@@ -43,7 +44,7 @@ function refusal(file: File): string | undefined {
 }
 
 interface Suggestion {
-  kind: 'command' | 'file';
+  kind: 'command' | 'mention' | 'file';
   label: string;
   detail?: string;
   /** Replaces the typed token. */
@@ -81,7 +82,11 @@ function tokenAt(text: string, caret: number): { kind: 'command' | 'file'; query
   return undefined;
 }
 
-export function messageInput(opts: { commands: () => CommandOption[]; files: (query: string) => Promise<string[]> }) {
+export function messageInput(opts: {
+  commands: () => CommandOption[];
+  files: (query: string) => Promise<string[]>;
+  mentions?: () => boolean;
+}) {
   const [files, setFiles] = createSignal<PendingFile[]>([]);
   const [error, setError] = createSignal<string>();
   const [suggestions, setSuggestions] = createSignal<Suggestion[]>([]);
@@ -150,11 +155,14 @@ export function messageInput(opts: { commands: () => CommandOption[]; files: (qu
 
   /** Updates suggestions for the token at the caret. */
   const update = (el: HTMLTextAreaElement) => {
-    token = tokenAt(el.value, el.selectionStart ?? el.value.length);
+    const caret = el.selectionStart ?? el.value.length;
+    const before = el.value.slice(0, caret);
+    const mentionMatch = opts.mentions?.() ? matchMentionQuery(before) : null;
+    token = tokenAt(el.value, caret);
     const mine = ++lookup;
-    if (!token) return setSuggestions([]);
-    const q = token.query.toLowerCase();
-    if (token.kind === 'command') {
+    if (!token && !mentionMatch) return setSuggestions([]);
+    if (token?.kind === 'command') {
+      const q = token.query.toLowerCase();
       const list = opts
         .commands()
         .map((c) => ({ c, score: commandScore(c, q) }))
@@ -169,36 +177,62 @@ export function messageInput(opts: { commands: () => CommandOption[]; files: (qu
         }));
       setSuggestions(list);
       setActive(0);
-    } else {
-      void opts.files(token.query).then(
-        (paths) => {
-          if (mine !== lookup) return;
-          // Claude Code reads a quoted path for names with spaces.
-          setSuggestions(
-            paths.slice(0, 14).map((p) => {
-              const { name, dir } = splitFileDisplay(p);
-              return {
-                kind: 'file' as const,
-                label: name,
-                detail: dir,
-                insert: /\s/.test(p) ? `@"${p}" ` : `@${p} `,
-              };
-            }),
-          );
-          setActive(0);
-        },
-        () => mine === lookup && setSuggestions([]),
-      );
+      return;
     }
+
+    const mentionItems: Suggestion[] = mentionMatch
+      ? mentionMatch.candidates.map((spec) => ({
+          kind: 'mention' as const,
+          label: spec.handle.slice(1),
+          detail: spec.description,
+          insert: `${spec.handle} `,
+        }))
+      : [];
+
+    if (mentionItems.length > 0) {
+      setSuggestions(mentionItems);
+      setActive(0);
+    }
+
+    const fileQuery = token?.kind === 'file' ? token.query : undefined;
+    if (fileQuery === undefined) return;
+
+    void opts.files(fileQuery).then(
+      (paths) => {
+        if (mine !== lookup) return;
+        const fileLimit = mentionItems.length > 0 ? Math.max(4, 14 - mentionItems.length) : 14;
+        // Claude Code reads a quoted path for names with spaces.
+        const fileItems: Suggestion[] = paths.slice(0, fileLimit).map((p) => {
+          const { name, dir } = splitFileDisplay(p);
+          return {
+            kind: 'file' as const,
+            label: name,
+            detail: dir,
+            insert: /\s/.test(p) ? `@"${p}" ` : `@${p} `,
+          };
+        });
+        setSuggestions([...mentionItems, ...fileItems]);
+        setActive(0);
+      },
+      () => mine === lookup && setSuggestions(mentionItems),
+    );
   };
 
   const pick = (el: HTMLTextAreaElement, s: Suggestion) => {
     // Where the token is now: the caret may have moved since the list was made.
     const caret = el.selectionStart ?? el.value.length;
-    token = tokenAt(el.value, caret);
-    if (!token) return close();
-    el.value = el.value.slice(0, token.start) + s.insert + el.value.slice(caret);
-    const at = token.start + s.insert.length;
+    let start: number | undefined;
+    if (s.kind === 'mention') {
+      const m = matchMentionQuery(el.value.slice(0, caret));
+      start = m?.startIndex;
+    }
+    if (start === undefined) {
+      token = tokenAt(el.value, caret);
+      start = token?.start;
+    }
+    if (start === undefined) return close();
+    el.value = el.value.slice(0, start) + s.insert + el.value.slice(caret);
+    const at = start + s.insert.length;
     el.setSelectionRange(at, at);
     el.focus();
     el.dispatchEvent(new Event('input', { bubbles: true }));
@@ -281,7 +315,15 @@ export function Suggestions(props: { input: MessageInput; field: () => HTMLTextA
     <Show when={props.input.suggestions().length > 0}>
       <div class="suggestions" role="listbox" ref={(el) => (listEl = el)}>
         <div class="suggestions-head" aria-hidden="true">
-          <span>{props.input.suggestions()[0]?.kind === 'file' ? 'Files' : 'Commands & Skills'}</span>
+          <span>
+            {props.input.suggestions().some((s) => s.kind === 'mention')
+              ? props.input.suggestions().some((s) => s.kind === 'file')
+                ? 'Models & Files'
+                : 'Models'
+              : props.input.suggestions()[0]?.kind === 'file'
+                ? 'Files'
+                : 'Commands & Skills'}
+          </span>
           <span class="suggestions-kbd">↑↓ · Tab / Enter</span>
         </div>
         <div class="suggestions-list">
@@ -301,7 +343,7 @@ export function Suggestions(props: { input: MessageInput; field: () => HTMLTextA
                 }}
               >
                 <span class={['suggestion-glyph', `is-${s.kind}`]} aria-hidden="true">
-                  {s.kind === 'file' ? '@' : '/'}
+                  {s.kind === 'command' ? '/' : '@'}
                 </span>
                 <span class="suggestion-label">{s.kind === 'command' ? s.label.slice(1) : s.label}</span>
                 <Show when={s.detail}>
