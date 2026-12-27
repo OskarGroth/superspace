@@ -1,0 +1,268 @@
+/* Inline Cross-Model @Mentions — calm borderless tonal styling across Dark Obsidian and Light Opal. */
+
+.composer-mention-hint {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 5px 12px;
+  margin-bottom: 6px;
+  border-radius: 10px;
+  background: var(--fill);
+  color: var(--text-2);
+  font-size: 13px;
+  line-height: 1.35;
+}
+
+.composer-mention-hint-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer-mention-hint-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--muted);
+  flex-shrink: 0;
+}
+
+.composer-mention-hint-handles {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.composer-mention-hint-toggle {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  padding: 2px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.composer-mention-hint-toggle:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.suggestion-glyph.is-mention {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.composer-mention-failed {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 12px;
+  margin-bottom: 6px;
+  border-radius: 10px;
+  background: var(--fill);
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+
+.composer-mention-failed-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+/* Inline mention cards stacked calmly in a bounded scroll region so messages/approvals/composer always keep viewport room. */
+.inline-mentions {
+  max-width: calc(var(--column) + 48px);
+  width: 100%;
+  margin: 0 auto;
+  padding: 6px 24px 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: min(36vh, 340px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  flex-shrink: 0;
+}
+
+.inline-mention-card {
+  border-radius: 12px;
+  padding: 12px 15px;
+  background: var(--surface);
+  box-shadow: inset 0 0 0 0.5px var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.inline-mention-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+
+.inline-mention-identity {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 7px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.inline-mention-handle {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.inline-mention-meta {
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.inline-mention-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.inline-mention-status.is-failed {
+  color: var(--error);
+}
+
+.inline-mention-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: pulse 1.4s ease-in-out infinite;
+}
+
+.inline-mention-quote {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--fill);
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.inline-mention-reply-to {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.inline-mention-prompt {
+  color: var(--text-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.inline-mention-body {
+  font-size: 15px;
+  line-height: 1.5;
+  color: var(--text);
+  max-height: 200px;
+  overflow-y: auto;
+}
+
+.inline-mention-body .markdown > :first-child {
+  margin-top: 0;
+}
+
+.inline-mention-body .markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.inline-mention-thinking {
+  font-size: 13.5px;
+  color: var(--muted);
+  padding: 2px 0;
+}
+
+.inline-mention-error {
+  font-size: 13px;
+  color: var(--error);
+}
+
+.inline-mention-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 0.5px solid var(--line);
+}
+
+.inline-mention-btn {
+  border: 0;
+  border-radius: 8px;
+  min-height: 28px;
+  padding: 0 10px;
+  background: var(--fill);
+  color: var(--text-2);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.inline-mention-btn:hover:not(:disabled) {
+  background: var(--selected);
+  color: var(--text);
+}
+
+.inline-mention-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.inline-mention-btn.primary {
+  background: var(--text);
+  color: var(--bg);
+}
+
+.inline-mention-btn.primary:hover:not(:disabled) {
+  opacity: 0.86;
+}
+
+.inline-mention-btn.quiet {
+  background: transparent;
+  color: var(--muted);
+}
+
+.inline-mention-btn.quiet:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.inline-mention-forwarded {
+  font-size: 12.5px;
+  color: var(--muted);
+  padding: 0 6px;
+}
+
+@media (max-width: 720px) {
+  .inline-mentions {
+    padding: 6px 14px 4px;
+    max-height: min(28vh, 220px);
+  }
+}

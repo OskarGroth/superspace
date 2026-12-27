@@ -56,6 +56,12 @@ export interface RoutinesUpdateEvent {
   at?: number;
 }
 
+export interface MentionsUpdateEvent {
+  seq: number;
+  sessionId?: string;
+  mentionId?: string;
+}
+
 export const sessions = new Store<SessionsState>({ connected: true, snapshotSeq: 0 });
 export const spaceUpdates = new Store<SpaceUpdateEvent>({ seq: 0 });
 export const previewUpdates = new Store<PreviewUpdateEvent>({ seq: 0 });
@@ -64,6 +70,7 @@ export const widgetUpdates = new Store<WidgetUpdateEvent>({ seq: 0 });
 export const workspaceUpdates = new Store<WorkspaceUpdateEvent>({ seq: 0 });
 export const flowUpdates = new Store<FlowUpdateEvent>({ seq: 0 });
 export const routinesUpdates = new Store<RoutinesUpdateEvent>({ seq: 0 });
+export const mentionsUpdates = new Store<MentionsUpdateEvent>({ seq: 0 });
 
 const previewChannel =
   typeof BroadcastChannel === 'function' ? new BroadcastChannel('superspace.preview') : undefined;
@@ -105,6 +112,7 @@ export function followSessions(): () => void {
       sessions: (list: SessionSummary[]) => {
         sessions.update((s) => ({ sessions: list, connected: true, snapshotSeq: s.snapshotSeq + 1 }));
         routinesUpdates.update((cur) => ({ seq: cur.seq + 1, at: Date.now() }));
+        mentionsUpdates.update((cur) => ({ seq: cur.seq + 1 }));
       },
       // A change only means something on top of a whole list.
       'sessions-delta': (d: { upsert: SessionSummary[]; remove: string[] }) => sessions.update((s) => (s.sessions ? { ...s, sessions: applyDelta(s.sessions, d) } : s)),
@@ -133,12 +141,20 @@ export function followSessions(): () => void {
       // Live host-owned Scheduled Routines updates (creates, toggles, runs, quiet/surfaced outcomes).
       routines_updated: (ev?: { at?: number }) =>
         routinesUpdates.update((cur) => ({ seq: cur.seq + 1, at: ev?.at ?? Date.now() })),
+      // Live host-owned Inline Cross-Model @Mentions updates (create, stream, settle, forward, dismiss).
+      mentions_updated: (ev?: { sessionId?: string; mentionId?: string }) =>
+        mentionsUpdates.update((cur) => ({
+          seq: cur.seq + 1,
+          sessionId: ev?.sessionId,
+          mentionId: ev?.mentionId,
+        })),
     },
     (connected) => sessions.update((s) => (s.connected === connected ? s : { ...s, connected })),
     () => {
       const now = Date.now();
       flowUpdates.update((cur) => ({ seq: cur.seq + 1, at: now, reason: 'wake' }));
       routinesUpdates.update((cur) => ({ seq: cur.seq + 1, at: now }));
+      mentionsUpdates.update((cur) => ({ seq: cur.seq + 1 }));
     },
   );
 }

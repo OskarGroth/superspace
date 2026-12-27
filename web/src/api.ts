@@ -7,6 +7,7 @@ import type {
   FlowUnlinkedSession,
   FlowWorkItem,
   GoalRecord,
+  InlineMentionRecord,
   ParseRoutineScheduleResult,
   PermissionMode,
   RoutineRecord,
@@ -297,6 +298,92 @@ export async function fetchRoutineRunsApi(id: string, limit = 20): Promise<{ run
 }
 
 export const sessionPath = (id: string, action: string) => `/api/sessions/${encodeURIComponent(id)}/${action}`;
+
+// ---- Inline Cross-Model @Mentions API (`/api/sessions/:id/mentions*`) ------------------
+
+function isValidMentionRecord(v: unknown): v is InlineMentionRecord {
+  if (!v || typeof v !== 'object') return false;
+  const r = v as Record<string, unknown>;
+  return (
+    typeof r.id === 'string' &&
+    typeof r.parentSessionId === 'string' &&
+    typeof r.childSessionId === 'string' &&
+    typeof r.handle === 'string' &&
+    typeof r.backend === 'string' &&
+    typeof r.status === 'string'
+  );
+}
+
+export async function fetchSessionMentionsApi(
+  sessionId: string,
+  opts: { includeDismissed?: boolean; signal?: AbortSignal } = {},
+): Promise<{ mentions: InlineMentionRecord[] }> {
+  const qs = opts.includeDismissed ? '?includeDismissed=1' : '?includeDismissed=0';
+  const res = await fetch(`${sessionPath(sessionId, 'mentions')}${qs}`, {
+    cache: 'no-store',
+    ...(opts.signal ? { signal: opts.signal } : {}),
+  });
+  if (res.status === 401) unpaired.set(true);
+  const data = await res.json().catch(() => null);
+  if (!res.ok) throw new ApiError((data as { error?: string } | null)?.error ?? `Could not load mentions (${res.status})`, res.status);
+  if (!data || !Array.isArray((data as { mentions?: unknown }).mentions)) {
+    throw new ApiError('Malformed mentions response', 502);
+  }
+  const mentions = ((data as { mentions: unknown[] }).mentions).filter(isValidMentionRecord);
+  return { mentions };
+}
+
+export async function postSessionMentionsApi(
+  sessionId: string,
+  body: { text: string; profile?: string; clientId?: string; fresh?: boolean },
+): Promise<{ mentions: InlineMentionRecord[] }> {
+  const data = await post<unknown>(sessionPath(sessionId, 'mentions'), body);
+  if (!data || typeof data !== 'object' || !Array.isArray((data as { mentions?: unknown }).mentions)) {
+    throw new ApiError('Malformed mentions response', 502);
+  }
+  const mentions = ((data as { mentions: unknown[] }).mentions).filter(isValidMentionRecord);
+  return { mentions };
+}
+
+export async function postForwardMentionApi(
+  sessionId: string,
+  mentionId: string,
+  body: { allowResume?: boolean; clientId?: string } = {},
+): Promise<{ mention: InlineMentionRecord; delivered: boolean }> {
+  const data = await post<unknown>(
+    sessionPath(sessionId, `mentions/${encodeURIComponent(mentionId)}/forward`),
+    body,
+  );
+  if (
+    !data ||
+    typeof data !== 'object' ||
+    !isValidMentionRecord((data as { mention?: unknown }).mention)
+  ) {
+    throw new ApiError('Malformed forward mention response', 502);
+  }
+  return {
+    mention: (data as { mention: InlineMentionRecord }).mention,
+    delivered: Boolean((data as { delivered?: unknown }).delivered),
+  };
+}
+
+export async function postDismissMentionApi(
+  sessionId: string,
+  mentionId: string,
+): Promise<{ mention: InlineMentionRecord }> {
+  const data = await post<unknown>(
+    sessionPath(sessionId, `mentions/${encodeURIComponent(mentionId)}/dismiss`),
+    {},
+  );
+  if (
+    !data ||
+    typeof data !== 'object' ||
+    !isValidMentionRecord((data as { mention?: unknown }).mention)
+  ) {
+    throw new ApiError('Malformed dismiss mention response', 502);
+  }
+  return { mention: (data as { mention: InlineMentionRecord }).mention };
+}
 
 /**
  * A client id per request content: asking again for the same thing (after a dropped reply,

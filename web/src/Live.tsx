@@ -3,12 +3,14 @@
 
 import { createEffect, createMemo, createSignal, For, Match, onSettled, Show, Switch, untrack } from 'solid-js';
 import type { BackendId, BackendOption, CommandOption, GoalVerifyChoice, LiveState, ModelOption, PendingRequest, ProfileOption, SessionSummary, ThreadSwitchResult, ThreadSwitchState } from '../../shared/types.ts';
+import { parseLeadingMentions } from '../../shared/mentions.ts';
 import { GoalCreateForm } from './GoalStrip.tsx';
 import { Markdown } from './Markdown.tsx';
 import { ApiError, post, requestIds, sessionPath } from './api.ts';
 import { formatElapsed } from './rows.ts';
 import { MODE_LABEL, Settings, startOptions } from './settings.tsx';
 import { launchSessionCouncil, startSessionGoal } from './state/goals.ts';
+import { mentionsFor } from './state/mentions.ts';
 import { nextPrimaryPermissionMode } from './state/permissionPrefs.ts';
 import { Popover } from './Popover.tsx';
 import { fromStore } from './adapter.ts';
@@ -904,8 +906,10 @@ const HOST_COMMANDS: CommandOption[] = [
 
 export function Composer(props: { session: SessionSummary; live?: LiveState }) {
   let field: HTMLTextAreaElement | undefined;
-  // The field is uncontrolled (see QuestionCard); this only tracks whether it's empty.
-  const [hasText, setHasText] = createSignal(false);
+  // The field is uncontrolled (see QuestionCard); this tracks its current text for Send + inline @mention hints.
+  const [composerText, setComposerText] = createSignal('');
+  const hasText = createMemo(() => Boolean(composerText().trim()));
+  const [bypassMention, setBypassMention] = createSignal(false);
   const { busy, error, run } = action();
   const working = createMemo(() => props.live?.phase === 'working');
   // One composer per session (the conversation is recreated when the session changes).
@@ -928,6 +932,32 @@ export function Composer(props: { session: SessionSummary; live?: LiveState }) {
   const input = messageInput({
     commands: allCommands,
     files: (q) => fetch(`${sessionPath(sessionId, 'files')}?q=${encodeURIComponent(q)}`).then((r) => (r.ok ? r.json() : [])),
+    mentions: () => !props.session.reviewOf,
+  });
+  const parsedMention = createMemo(() =>
+    !props.session.reviewOf ? parseLeadingMentions(composerText()) : null,
+  );
+  const parsedMentionHandlesKey = createMemo(
+    () => parsedMention()?.targets.map((t) => t.handle).join(' ') ?? '',
+  );
+  createEffect(
+    () => parsedMentionHandlesKey(),
+    () => {
+      setBypassMention(false);
+    },
+    { defer: true },
+  );
+  const mentionHasAttachments = createMemo(() => Boolean(parsedMention() && input.files().length > 0 && !bypassMention()));
+  const activeMention = createMemo(() => (bypassMention() || input.files().length > 0 ? null : parsedMention()));
+  const mentionHandlesSummary = createMemo(() => {
+    const m = parsedMention();
+    if (!m) return '';
+    return m.targets.map((t) => t.handle).join(' & ');
+  });
+  const [failedMentionDraft, setFailedMentionDraft] = createSignal<{ text: string; clientId: string }>();
+  const restorableFailedDraft = createMemo(() => {
+    const d = failedMentionDraft();
+    return d && composerText().trim() !== d.text.trim() ? d : undefined;
   });
   const ready = () => hasText() || input.files().length > 0;
   let draftSaveTimer: ReturnType<typeof setTimeout> | undefined;
@@ -960,13 +990,14 @@ export function Composer(props: { session: SessionSummary; live?: LiveState }) {
     if (field && field.value) {
       field.value = '';
     }
-    setHasText(false);
+    setComposerText('');
+    setBypassMention(false);
   };
   const acceptCarriedDraft = (carried: CarryDraft): boolean => {
     if (!field || field.value.trim() || input.files().length > 0) return false;
     if (carried.text.trim()) {
       field.value = carried.text;
-      setHasText(true);
+      setComposerText(carried.text);
     }
     if (carried.attachments.length > 0) {
       input.restore(carried.attachments);
@@ -979,7 +1010,7 @@ export function Composer(props: { session: SessionSummary; live?: LiveState }) {
     if (!field || !trimmed) return false;
     const current = field.value.trimEnd();
     field.value = current ? `${current}\n\n${trimmed}` : trimmed;
-    setHasText(true);
+    setComposerText(field.value);
     flushDraftSave();
     field.focus();
     const len = field.value.length;
@@ -1117,6 +1148,47 @@ export function Composer(props: { session: SessionSummary; live?: LiveState }) {
         void runCouncilNow();
         return;
       }
+    }
+    // Do NOT silently reroute a leading @Model mention with attachments to the parent session.
+    if (mentionHasAttachments()) {
+      setHostActionError('Inline @mentions don’t support attachments yet — remove attachments or click "Send normally ×".');
+      return;
+    }
+    // Inline cross-model @mention submission (strict read-only sidekick, unless user toggled "Send normally ×").
+    const mentionParsed = activeMention();
+    if (mentionParsed && !input.files().length) {
+      if (hostActionBusy()) return;
+      const rawPrompt = field.value;
+      // P1-6: Host resolves per-target profile inheritance (same-backend inherits parent profile,
+      // cross-backend uses target backend's default profile), so mixed mentions like `@Codex @Opus`
+      // on a `work`-profile Claude parent give `@Opus` `work` and `@Codex` default!
+      // P1-7: Reuse `clientId` ONLY when retrying a failed submission; every intentional new submit gets a fresh UUID.
+      const pendingFailed = failedMentionDraft();
+      const clientId =
+        pendingFailed && pendingFailed.text === rawPrompt
+          ? pendingFailed.clientId
+          : crypto.randomUUID();
+      clearFieldAndDraft();
+      setFailedMentionDraft(undefined);
+      setHostActionBusy(true);
+      setHostActionError(undefined);
+      void mentionsFor(sessionId)
+        .submit(rawPrompt, { clientId })
+        .catch((err) => {
+          setHostActionError((err as Error).message || 'Could not send inline mention');
+          if (field && !field.value.trim()) {
+            field.value = rawPrompt;
+            setComposerText(rawPrompt);
+            setFailedMentionDraft({ text: rawPrompt, clientId });
+          } else {
+            // Preserve failed draft non-destructively when the user already began typing a new message.
+            setFailedMentionDraft({ text: rawPrompt, clientId });
+          }
+        })
+        .finally(() => {
+          setHostActionBusy(false);
+        });
+      return;
     }
     const attachments = input.attachments();
     clearFieldAndDraft();
@@ -1302,6 +1374,74 @@ export function Composer(props: { session: SessionSummary; live?: LiveState }) {
       <Show when={hostActionError()}>
         <div class="composer-host-err">{hostActionError()}</div>
       </Show>
+      <Show when={restorableFailedDraft()}>
+        {(draft) => (
+          <div class="composer-mention-failed" role="status">
+            <span>Previous inline mention failed to send.</span>
+            <span class="composer-mention-failed-actions">
+              <button
+                type="button"
+                class="composer-mention-hint-toggle"
+                onClick={() => {
+                  if (!field) return;
+                  field.value = draft().text;
+                  setComposerText(draft().text);
+                  field.focus();
+                }}
+              >
+                Restore draft
+              </button>
+              <button
+                type="button"
+                class="composer-mention-hint-toggle"
+                onClick={() => setFailedMentionDraft(undefined)}
+              >
+                Dismiss
+              </button>
+            </span>
+          </div>
+        )}
+      </Show>
+      <Show when={parsedMention()}>
+        <div class="composer-mention-hint" role="status">
+          <Show
+            when={!bypassMention()}
+            fallback={
+              <>
+                <span class="composer-mention-hint-main">
+                  <span>Sending literally to {backendLabel(props.session.backend)}</span>
+                </span>
+                <button
+                  type="button"
+                  class="composer-mention-hint-toggle"
+                  onClick={() => setBypassMention(false)}
+                >
+                  Ask inline
+                </button>
+              </>
+            }
+          >
+            <span class="composer-mention-hint-main">
+              <span class="composer-mention-hint-dot" aria-hidden="true" />
+              <Show
+                when={!mentionHasAttachments()}
+                fallback={<span>Inline @mentions don’t support attachments — remove them or send normally</span>}
+              >
+                <span>
+                  Asking <span class="composer-mention-hint-handles">{mentionHandlesSummary()}</span> · Read-only inline
+                </span>
+              </Show>
+            </span>
+            <button
+              type="button"
+              class="composer-mention-hint-toggle"
+              onClick={() => setBypassMention(true)}
+            >
+              Send normally ×
+            </button>
+          </Show>
+        </div>
+      </Show>
       <div class="composer-box" onDragOver={(e) => e.preventDefault()} onDrop={input.drop}>
         <Suggestions input={input} field={() => field} />
         <AttachedFiles input={input} />
@@ -1312,7 +1452,7 @@ export function Composer(props: { session: SessionSummary; live?: LiveState }) {
             id={`composer-input-${sessionId}`}
             name="message"
             rows={1}
-            title="/ for commands, @ for files"
+            title={props.session.reviewOf ? '/ for commands, @ for files' : '/ for commands, @ for models or files'}
             placeholder={
               props.session.reviewOf
                 ? 'Ask a read-only follow-up question'
@@ -1324,17 +1464,17 @@ export function Composer(props: { session: SessionSummary; live?: LiveState }) {
             }
             onInput={(e) => {
               const el = e.currentTarget;
-              setHasText(!!el.value.trim());
+              setComposerText(el.value);
               scheduleDraftSave();
               input.update(el);
               // A session reports its commands only once it has started: ask again when needed.
               if (el.value.startsWith('/') && !commands().length) void loadCommands().then(() => input.update(el));
             }}
             onChange={(e) => {
-              setHasText(!!e.currentTarget.value.trim());
+              setComposerText(e.currentTarget.value);
               scheduleDraftSave();
             }}
-            onKeyUp={(e) => setHasText(!!e.currentTarget.value.trim())}
+            onKeyUp={(e) => setComposerText(e.currentTarget.value)}
             onPaste={input.paste}
             // Late, so a tap on a suggestion (which may blur the field first on a phone) still lands.
             onBlur={() => setTimeout(input.close, 200)}
@@ -1369,7 +1509,7 @@ export function Composer(props: { session: SessionSummary; live?: LiveState }) {
               const caret = before.length + inserted.length;
               field.setSelectionRange(caret, caret);
               field.focus();
-              setHasText(Boolean(field.value.trim()));
+              setComposerText(field.value);
               scheduleDraftSave();
             }}
           />

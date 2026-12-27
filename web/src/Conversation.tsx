@@ -18,6 +18,7 @@ import { ThreadSwitchPopover } from './ThreadSwitchPopover.tsx';
 import { preferredReadyProfile } from './state/carryTargets.ts';
 import { Collapsible, EntryView } from './Entries.tsx';
 import { GoalStrip } from './GoalStrip.tsx';
+import { InlineMentions } from './InlineMentions.tsx';
 import { DesktopSupervisionBar } from './DesktopSupervisionBar.tsx';
 import { Changes } from './Changes.tsx';
 import { Composer, PendingCards, StreamingRow } from './Live.tsx';
@@ -731,6 +732,12 @@ export function Conversation(props: {
           snapshotSeq={feed().snapshotSeq}
         />
         <GoalStrip session={props.session} live={live() ?? undefined} onOpenSession={props.onOpenCompanionSession} />
+        <InlineMentions
+          sessionId={props.session.id}
+          parentBackend={props.session.backend}
+          parentPhase={phase()}
+          onOpenSession={props.onOpenCompanionSession}
+        />
       </Show>
       <Show when={isReviewSession()}>
         <ReviewForwardBar
