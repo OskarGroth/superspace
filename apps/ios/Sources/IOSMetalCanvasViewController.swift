@@ -133,6 +133,7 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         case none
         case drawer
         case chat
+        case mentionPopup
         case flow
         case diffs
         case orchestration
@@ -257,6 +258,9 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
             self.caretBlinkStartTime = CACurrentMediaTime()
             self.state.caretBlinkVisible = true
             self.requestRender()
+        }
+        state.onVoiceOverAnnouncement = { msg in
+            UIAccessibility.post(notification: .announcement, argument: msg)
         }
 
         voiceEngine.onSubmitUtterance = { [weak self] text in
@@ -849,6 +853,15 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         let pt = gesture.location(in: canvasView)
         guard let scene = renderer.lastScene else { return }
 
+        // Dismiss live `@` mention autocomplete popup cleanly when tapping outside both popup and composer.
+        if state.isMentionPopupEffectivelyVisible {
+            let inPopup = scene.mentionPopupRectPt?.contains(pt) ?? false
+            let inComposer = scene.capsuleRectPt.contains(pt) || scene.composerRectPt.contains(pt)
+            if !inPopup && !inComposer {
+                controller.dismissMentionPopup()
+            }
+        }
+
         // 1. Always evaluate top-most HitRegion via shared clip/z-order winner resolver FIRST so overlay buttons
         // (`Scan QR`, `Cancel`, `×`, Settings search clear button) win over underlying text field rects!
         if let hit = scene.topHitRegion(at: pt, enabledOnly: true) {
@@ -933,7 +946,8 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
             return rAct.isComposerAction
         case .inlineMentionAction(let mAct):
             switch mAct {
-            case .selectAutocomplete, .dismissAutocomplete, .toggleBypass:
+            case .selectAutocomplete, .dismissAutocomplete, .consumeBackdrop, .toggleBypass,
+                 .retryFailedDraft, .restoreFailedDraft, .dismissFailedDraft:
                 return true
             case .forward, .openThread, .dismiss:
                 return false
@@ -1084,6 +1098,12 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
             || renderer.commandPalette.isOpen {
             return .none
         }
+        if state.isMentionPopupEffectivelyVisible,
+           state.mentionPopupMaxScrollY > 0.5,
+           let popRect = scene.mentionPopupRectPt,
+           popRect.contains(pt) {
+            return .mentionPopup
+        }
         if !isCompactPhone && pt.x >= 0 && pt.x < CGFloat(scene.sidebarWidthPt) {
             return .drawer
         }
@@ -1130,6 +1150,9 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         case .reviewForwardChecklist:
             let next = max(0, min(state.reviewForwardMaxScrollY, state.reviewForwardScrollY + Float(deltaY)))
             state.reviewForwardScrollY = next
+        case .mentionPopup:
+            let next = max(0, min(state.mentionPopupMaxScrollY, state.mentionPopupScrollY + Float(deltaY)))
+            state.mentionPopupScrollY = next
         case .flow:
             if state.flowDisplayMode == .routines {
                 let next = max(0, min(state.routinesMaxScrollY, state.routinesScrollY + deltaY))
@@ -1235,7 +1258,7 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
             if state.routineComposer.isOpen && !state.routineComposer.isSubmitting {
                 textInputBridge.focus(target: .secondary(.routinePrompt))
             }
-        case .inlineMentionAction(.selectAutocomplete):
+        case .inlineMentionAction(.selectAutocomplete), .inlineMentionAction(.restoreFailedDraft):
             textInputBridge.syncFromCoreToTextView()
         default:
             break
@@ -1406,7 +1429,7 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
 
     func submitComposer() {
         textInputBridge.commitMarkedTextIfNeeded()
-        if state.isMentionPopupVisible && controller.acceptSelectedMentionAutocomplete() {
+        if state.isMentionPopupEffectivelyVisible && controller.acceptSelectedMentionAutocomplete() {
             textInputBridge.syncFromCoreToTextView()
             impactLight.impactOccurred()
             state.markDirty()
@@ -1434,6 +1457,49 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
             state.markDirty()
             requestRender()
         }
+    }
+
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        if state.isMentionPopupEffectivelyVisible && !state.composerEditor.hasMarkedText {
+            for press in presses {
+                guard let key = press.key else { continue }
+                let hasNoCmdCtrlOpt = !key.modifierFlags.contains(.command)
+                    && !key.modifierFlags.contains(.control)
+                    && !key.modifierFlags.contains(.alternate)
+                guard hasNoCmdCtrlOpt else { continue }
+                switch key.keyCode {
+                case .keyboardUpArrow where !key.modifierFlags.contains(.shift):
+                    if controller.stepMentionAutocompleteSelection(delta: -1) {
+                        requestRender()
+                        return
+                    }
+                case .keyboardDownArrow where !key.modifierFlags.contains(.shift):
+                    if controller.stepMentionAutocompleteSelection(delta: 1) {
+                        requestRender()
+                        return
+                    }
+                case .keyboardTab where !key.modifierFlags.contains(.shift):
+                    if controller.acceptSelectedMentionAutocomplete() {
+                        textInputBridge.syncFromCoreToTextView()
+                        requestRender()
+                        return
+                    }
+                case .keyboardReturnOrEnter where !key.modifierFlags.contains(.shift):
+                    if controller.acceptSelectedMentionAutocomplete() {
+                        textInputBridge.syncFromCoreToTextView()
+                        requestRender()
+                        return
+                    }
+                case .keyboardEscape:
+                    controller.dismissMentionPopup()
+                    requestRender()
+                    return
+                default:
+                    break
+                }
+            }
+        }
+        super.pressesBegan(presses, with: event)
     }
 
     func prefillComposer(_ text: String) {

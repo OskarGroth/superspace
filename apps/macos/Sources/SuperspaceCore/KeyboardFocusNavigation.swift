@@ -571,6 +571,7 @@ public enum KeyboardFocusNavigator {
         case .routineSurfaceAction(let rAct):
             return "routine:\(routineActionKey(rAct))"
         case .inlineMentionAction(let mAct):
+            if case .consumeBackdrop = mAct { return nil }
             return "mention:\(inlineMentionActionKey(mAct))"
         }
     }
@@ -579,7 +580,11 @@ public enum KeyboardFocusNavigator {
         switch act {
         case .selectAutocomplete(let handle): return "autocomplete:\(handle.lowercased())"
         case .dismissAutocomplete: return "autocomplete-dismiss"
+        case .consumeBackdrop: return "backdrop"
         case .toggleBypass: return "bypass-toggle"
+        case .retryFailedDraft: return "failed-retry"
+        case .restoreFailedDraft: return "failed-restore"
+        case .dismissFailedDraft: return "failed-dismiss"
         case .forward(let mid, _): return "forward:\(mid)"
         case .openThread(let cid): return "open:\(cid)"
         case .dismiss(let mid): return "dismiss:\(mid)"

@@ -58,6 +58,9 @@ final class WorkspaceAccessibilityBridge {
 
     init(hostView: MetalWorkspaceView) {
         self.hostView = hostView
+        hostView.state.onVoiceOverAnnouncement = { [weak self] msg in
+            self?.postAnnouncement(msg)
+        }
     }
 
     // MARK: - Helpers
@@ -1380,9 +1383,24 @@ final class WorkspaceAccessibilityBridge {
             if case .focusComposerField = rAct { return nil }
             let key = KeyboardFocusNavigator.baseControlKey(for: action, rectPt: .zero, windowSizePt: .zero) ?? "routine-action"
             return ButtonDescriptor(key: key, title: explicit ?? "Routine action", approvalSnapshot: nil)
-        case .inlineMentionAction:
+        case .inlineMentionAction(let mAct):
+            if case .consumeBackdrop = mAct { return nil }
             let key = KeyboardFocusNavigator.baseControlKey(for: action, rectPt: .zero, windowSizePt: .zero) ?? "inline-mention-action"
-            return ButtonDescriptor(key: key, title: explicit ?? "Inline mention action", approvalSnapshot: nil)
+            let fallbackTitle: String = {
+                switch mAct {
+                case .selectAutocomplete(let h): return "Mention \(h)"
+                case .dismissAutocomplete: return "Dismiss mention menu"
+                case .consumeBackdrop: return ""
+                case .toggleBypass: return "Toggle inline mention bypass"
+                case .retryFailedDraft: return "Retry failed mention"
+                case .restoreFailedDraft: return "Restore failed mention draft"
+                case .dismissFailedDraft: return "Dismiss failed mention notice"
+                case .forward(_, let allowResume): return allowResume ? "Resume and send reply" : "Send reply to thread"
+                case .openThread: return "Open mention thread"
+                case .dismiss: return "Dismiss mention"
+                }
+            }()
+            return ButtonDescriptor(key: key, title: explicit ?? fallbackTitle, approvalSnapshot: nil)
         }
     }
 

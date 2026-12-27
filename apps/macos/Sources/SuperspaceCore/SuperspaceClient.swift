@@ -540,6 +540,9 @@ public final class SuperspaceClient: @unchecked Sendable {
     internal var lastAppliedRoutineRunsFetchGenById: [String: UInt64] = [:]
     internal var mentionsFetchGen: UInt64 = 0
     internal var lastAppliedMentionsFetchGenBySession: [String: UInt64] = [:]
+    internal var mentionsMutationGenBySession: [String: UInt64] = [:]
+    internal var mentionsInFlightRefreshBySession: [String: Task<Void, Never>] = [:]
+    internal var mentionsNeedsTrailingRefreshBySession: Set<String> = []
     internal var workWithDoneFetchGen: UInt64 = 0
     internal var lastAppliedWorkWithDoneFetchGen: UInt64 = 0
     internal var hostSwitchGen: UInt64 = 0
@@ -931,6 +934,10 @@ public final class SuperspaceClient: @unchecked Sendable {
         lastAppliedRoutineRunsFetchGenById.removeAll()
         mentionsFetchGen &+= 1
         lastAppliedMentionsFetchGenBySession.removeAll()
+        mentionsMutationGenBySession.removeAll()
+        mentionsNeedsTrailingRefreshBySession.removeAll()
+        let prevMentionsInFlight = Array(mentionsInFlightRefreshBySession.values)
+        mentionsInFlightRefreshBySession.removeAll()
         workWithDoneFetchGen &+= 1
         lastAppliedWorkWithDoneFetchGen = workWithDoneFetchGen
         hostSwitchGen &+= 1
@@ -959,6 +966,7 @@ public final class SuperspaceClient: @unchecked Sendable {
         prevFlowTask?.cancel()
         prevRoutinesTask?.cancel()
         prevMentionsTask?.cancel()
+        for t in prevMentionsInFlight { t.cancel() }
         prevFilesTask?.cancel()
         oldSession.invalidateAndCancel()
 
@@ -1433,6 +1441,9 @@ public final class SuperspaceClient: @unchecked Sendable {
         let prevStream = sessionStreamTask
         let prevFilesDebounce = sessionFilesDebounceTask
         let prevMentionsDebounce = mentionsDebounceTask
+        let prevMentionsInFlightSel = Array(mentionsInFlightRefreshBySession.values)
+        mentionsInFlightRefreshBySession.removeAll()
+        mentionsNeedsTrailingRefreshBySession.removeAll()
         sessionStreamTask = nil
         sessionFilesDebounceTask = nil
         mentionsDebounceTask = nil
@@ -1441,6 +1452,7 @@ public final class SuperspaceClient: @unchecked Sendable {
         prevStream?.cancel()
         prevFilesDebounce?.cancel()
         prevMentionsDebounce?.cancel()
+        for t in prevMentionsInFlightSel { t.cancel() }
 
         // Synchronously apply on main thread so calling `sendMessage` in the same runloop turn
         // always observes the newly selected `state.activeSessionId`.

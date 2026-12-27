@@ -744,15 +744,18 @@ public enum SceneBuilder {
                 height: CGFloat(pendingAttachmentStripH)
             ))
         }
-        var approvalTopY = Float(capsuleRect.minY) - pendingAttachmentStripH
-        if state.pendingAttachments.isEmpty && !state.isMentionPopupVisible && state.activeLeadingMentionParse != nil {
-            approvalTopY -= (isCompactPhone ? 48.0 : 36.0)
-        }
+        let usesTouchTargets = state.usesTouchTargets || isCompactPhone
+        let hasMentionWhisperOrRecovery = state.pendingAttachments.isEmpty
+            && !state.isMentionPopupEffectivelyVisible
+            && (state.activeLeadingMentionParse != nil || state.activeFailedMentionDraft != nil)
+        let mentionWhisperReserveH: Float = hasMentionWhisperOrRecovery ? (usesTouchTargets ? 48.0 : 36.0) : 0.0
+        var approvalTopY = Float(capsuleRect.minY) - pendingAttachmentStripH - mentionWhisperReserveH
         var approvalCardRectPt: CGRect? = nil
         if let pendingReq = state.pendingRequests.first {
             let prevTop = approvalTopY
-            // When Voice Mode is active, anchor ApprovalCard cleanly above Voice Mode's 56pt bottom dock
-            // so approval buttons and the Voice Mode dock never overlap at any window height.
+            // When Voice Mode is active, anchor ApprovalCard cleanly above Voice Mode's 56pt bottom dock;
+            // otherwise lift `approvalAnchorRect` strictly ABOVE pending attachments AND any mention whisper/recovery strip
+            // so the whisper chip can NEVER overlap or conceal an interactive Allow/Deny button!
             let approvalAnchorRect: CGRect
             if voiceT > 0.05 {
                 let voiceDockTopY = CGFloat(H) - CGFloat(96 + safeBottomPt)
@@ -765,7 +768,12 @@ public enum SceneBuilder {
                     height: 44
                 )
             } else {
-                approvalAnchorRect = capsuleRect
+                approvalAnchorRect = CGRect(
+                    x: capsuleRect.minX,
+                    y: capsuleRect.minY - CGFloat(pendingAttachmentStripH + mentionWhisperReserveH),
+                    width: capsuleRect.width,
+                    height: capsuleRect.height
+                )
             }
             let approvalOut = ApprovalCardView.render(
                 ctx: ctx,
@@ -1063,7 +1071,11 @@ public enum SceneBuilder {
             ctx.activeLayer = prevLayer
         }
 
-        // 5G3. Live `@` Mention Autocomplete Popover & Whisper Indicator Chip above Sky Capsule
+        // 5G3. Live `@` Mention Autocomplete Popover & Whisper Indicator / Failed-Draft Strip above Sky Capsule
+        var mentionPopupRectPt: CGRect? = nil
+        var mentionWhisperRectPt: CGRect? = nil
+        state.mentionPopupRectPt = .zero
+        state.mentionPopupMaxScrollY = 0
         if !hideCompactSettingsCapsule && voiceWorkspaceReveal > 0.2 && !commandPalette.isOpen && !state.showOrbQuickMenu {
             if let mentionPopRect = SkyOverlayView.renderMentionAutocompletePopover(
                 ctx: ctx,
@@ -1074,8 +1086,11 @@ public enum SceneBuilder {
                 windowH: H,
                 safeTopPt: isCompactPhone ? compactStageTopPt : safeTopPt,
                 isCompactPhone: isCompactPhone,
+                isTouchLayout: usesTouchTargets,
                 workspaceAlpha: workspaceAlpha * voiceWorkspaceReveal
             ) {
+                mentionPopupRectPt = mentionPopRect
+                state.mentionPopupRectPt = mentionPopRect
                 ambientInteractiveRectsPt.append(mentionPopRect.insetBy(dx: -6, dy: -6))
             } else if let whisperRect = SkyOverlayView.renderMentionWhisperChip(
                 ctx: ctx,
@@ -1084,8 +1099,10 @@ public enum SceneBuilder {
                 pendingAttachmentStripH: pendingAttachmentStripH,
                 windowW: W,
                 isCompactPhone: isCompactPhone,
+                isTouchLayout: usesTouchTargets,
                 workspaceAlpha: workspaceAlpha * voiceWorkspaceReveal
             ) {
+                mentionWhisperRectPt = whisperRect
                 ambientInteractiveRectsPt.append(whisperRect.insetBy(dx: -4, dy: -4))
             }
         }
@@ -1289,6 +1306,7 @@ public enum SceneBuilder {
             approvalCardRectPt: approvalCardRectPt,
             commandPaletteRectPt: commandPaletteRectPt,
             orbQuickMenuRectPt: orbQuickMenuRectPt,
+            mentionPopupRectPt: mentionPopupRectPt,
             slotRectsPt: slotRectsPt,
             activeArtifactRectPt: activeArtifactRectPt,
             staticTexts: ctx.axStaticTexts,
@@ -1349,6 +1367,8 @@ public enum SceneBuilder {
             commandPaletteRectPt: commandPaletteRectPt,
             settingsSheetRectPt: settingsSheetRectPt,
             orbQuickMenuRectPt: orbQuickMenuRectPt,
+            mentionPopupRectPt: mentionPopupRectPt,
+            mentionWhisperRectPt: mentionWhisperRectPt,
             webSlotRectPt: webSlotRectPt,
             terminalSlotRectPt: terminalSlotRectPt,
             diffsSlotRectPt: diffsSlotRectPt,
@@ -1476,6 +1496,7 @@ public enum SceneBuilder {
         approvalCardRectPt: CGRect?,
         commandPaletteRectPt: CGRect,
         orbQuickMenuRectPt: CGRect?,
+        mentionPopupRectPt: CGRect? = nil,
         slotRectsPt: [CGRect],
         activeArtifactRectPt: CGRect,
         staticTexts: [AXStaticTextDescriptor],
@@ -1626,6 +1647,15 @@ public enum SceneBuilder {
                     role: .group,
                     label: "Composer",
                     rectPt: compContainerRect
+                ))
+            }
+            if let mPopRect = mentionPopupRectPt, !mPopRect.isEmpty {
+                containers.append(AXContainerDescriptor(
+                    id: "container:popover:mention-autocomplete",
+                    region: .popover,
+                    role: .popover,
+                    label: "Mention models",
+                    rectPt: mPopRect
                 ))
             }
             let combinedSlotRect = slotRectsPt.reduce(CGRect.null) { $0.union($1) }

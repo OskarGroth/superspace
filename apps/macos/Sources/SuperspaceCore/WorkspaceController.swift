@@ -3775,8 +3775,31 @@ public final class WorkspaceController {
         case .dismissAutocomplete:
             dismissMentionPopup()
 
+        case .consumeBackdrop:
+            // Intentionally absorbs clicks on popover/chip background so underlying approval/chat buttons never receive click-throughs.
+            break
+
         case .toggleBypass:
             state.mentionBypassActive.toggle()
+            state.markDirty()
+
+        case .retryFailedDraft:
+            guard let sid = state.activeSessionId,
+                  let failed = state.failedMentionDraftBySession[sid],
+                  let parsed = InlineMentionHelper.parseLeadingMentions(failed.rawInput) else { return }
+            state.failedMentionDraftBySession.removeValue(forKey: sid)
+            dispatchInlineMentionSubmission(sessionId: sid, parsed: parsed, clientId: failed.clientId, clearComposer: false)
+
+        case .restoreFailedDraft:
+            guard let sid = state.activeSessionId,
+                  let failed = state.failedMentionDraftBySession.removeValue(forKey: sid) else { return }
+            state.composerEditor.setText(failed.rawInput, selectEnd: true, recordUndo: true)
+            setFocus(.composer)
+            state.markDirty()
+
+        case .dismissFailedDraft:
+            guard let sid = state.activeSessionId else { return }
+            state.failedMentionDraftBySession.removeValue(forKey: sid)
             state.markDirty()
 
         case .openThread(let childSessionId):
@@ -3784,17 +3807,14 @@ public final class WorkspaceController {
             guard !trimmed.isEmpty else { return }
             selectSessionInternal(trimmed, dismissStandalonePostures: true)
 
-        case .forward(let mentionId, let requestedAllowResume):
+        case .forward(let mentionId, let allowResume):
             guard let sid = state.activeSessionId, !sid.isEmpty else { return }
             guard !state.inlineMentionActionInFlightIds.contains(mentionId) else { return }
             guard let mention = state.visibleInlineMentions.first(where: { $0.id == mentionId }),
                   mention.isCompleted,
                   !mention.isForwarded else { return }
 
-            let activeStatus = state.activeSession?.status.lowercased() ?? ""
-            let parentExited = (activeStatus == "exited" || activeStatus == "ended" || activeStatus == "stopped" || activeStatus == "dead")
-            let effectiveAllowResume = requestedAllowResume || parentExited || state.inlineMentionNeedsResumeIds.contains(mentionId)
-
+            // Explicit allowResume binding: ordinary "Send" sends allowResume=false; "Resume & send" passes allowResume=true.
             state.inlineMentionActionInFlightIds.insert(mentionId)
             state.inlineMentionErrorsById.removeValue(forKey: mentionId)
             state.markDirty()
@@ -3808,12 +3828,12 @@ public final class WorkspaceController {
 
             let pinnedHostGen = client.currentHostSwitchGen
             let controllerBox = WeakControllerBox(self)
-            let clientId = "fwd-\(mentionId)-\(UUID().uuidString.prefix(8))"
+            let clientId = InlineMentionHelper.forwardClientId(for: mentionId)
             Task {
                 let res = await client.forwardInlineMention(
                     sessionId: sid,
                     mentionId: mentionId,
-                    allowResume: effectiveAllowResume,
+                    allowResume: allowResume,
                     clientId: clientId,
                     expectedHostGen: pinnedHostGen
                 )
@@ -3851,9 +3871,9 @@ public final class WorkspaceController {
                             )
                             ctrl.state.upsertInlineMentionIfFresh(patched)
                         }
-                    } else if res.needsResume && !effectiveAllowResume {
+                    } else if res.needsResume && !allowResume {
                         ctrl.state.inlineMentionNeedsResumeIds.insert(mentionId)
-                        ctrl.state.inlineMentionErrorsById[mentionId] = "Parent session exited — click Resume & send to wake it."
+                        ctrl.state.inlineMentionErrorsById[mentionId] = "Parent session is not running — click Resume & send to wake it."
                     } else {
                         ctrl.state.inlineMentionErrorsById[mentionId] = res.message
                     }
@@ -3865,10 +3885,14 @@ public final class WorkspaceController {
             guard let sid = state.activeSessionId, !sid.isEmpty else { return }
             guard !state.inlineMentionActionInFlightIds.contains(mentionId) else { return }
 
-            // Optimistic placeholder that hasn't been confirmed by server yet: remove locally immediately.
+            // Optimistic placeholder that hasn't been confirmed by server yet: record clientId so when POST resolves
+            // we immediately auto-dismiss the server mention and never let it reappear.
             if mentionId.hasPrefix("optimistic-mention-") {
                 state.inlineMentionDismissedIds.insert(mentionId)
                 for (cid, list) in state.inlineMentionOptimisticByClientId {
+                    if list.contains(where: { $0.id == mentionId }) {
+                        state.pendingDismissMentionClientIds.insert(cid)
+                    }
                     let filtered = list.filter { $0.id != mentionId }
                     if filtered.isEmpty {
                         state.inlineMentionOptimisticByClientId.removeValue(forKey: cid)
@@ -3910,9 +3934,10 @@ public final class WorkspaceController {
                         ctrl.state.inlineMentionErrorsById.removeValue(forKey: mentionId)
                         ctrl.state.inlineMentionNeedsResumeIds.remove(mentionId)
                     } else {
-                        // Rollback optimistic dismissal and surface inline error cleanly.
+                        // Rollback optimistic dismissal cleanly while preserving the authoritative record, then reconcile with host.
                         ctrl.state.inlineMentionDismissedIds.remove(mentionId)
                         ctrl.state.inlineMentionErrorsById[mentionId] = res.message
+                        Task { _ = await client.fetchInlineMentions(sessionId: sid) }
                     }
                     ctrl.state.markDirty()
                 }
@@ -3922,20 +3947,32 @@ public final class WorkspaceController {
 
     @discardableResult
     public func stepMentionAutocompleteSelection(delta: Int) -> Bool {
-        guard state.isMentionPopupVisible, let match = state.activeMentionAutocomplete, !match.candidates.isEmpty else {
+        guard state.isMentionPopupEffectivelyVisible, let match = state.activeMentionAutocomplete, !match.candidates.isEmpty else {
             return false
         }
         let count = match.candidates.count
         let cur = max(0, min(count - 1, state.mentionPopupSelectedIndex))
         let next = ((cur + delta) % count + count) % count
         state.mentionPopupSelectedIndex = next
+        // Keep keyboard-selected row cleanly inside the scrolled popup viewport
+        let rowH: Float = state.usesTouchTargets ? 44.0 : 34.0
+        let itemTop = Float(next) * rowH
+        let itemBottom = itemTop + rowH
+        let maxVisibleH = max(rowH, Float(state.mentionPopupRectPt.height) - 12.0)
+        if state.mentionPopupMaxScrollY > 0.5 && state.mentionPopupRectPt.height > 20 {
+            if itemTop < state.mentionPopupScrollY {
+                state.mentionPopupScrollY = itemTop
+            } else if itemBottom > state.mentionPopupScrollY + maxVisibleH {
+                state.mentionPopupScrollY = min(state.mentionPopupMaxScrollY, itemBottom - maxVisibleH)
+            }
+        }
         state.markDirty()
         return true
     }
 
     @discardableResult
     public func acceptSelectedMentionAutocomplete() -> Bool {
-        guard state.isMentionPopupVisible, let match = state.activeMentionAutocomplete, !match.candidates.isEmpty else {
+        guard state.isMentionPopupEffectivelyVisible, let match = state.activeMentionAutocomplete, !match.candidates.isEmpty else {
             return false
         }
         let idx = max(0, min(match.candidates.count - 1, state.mentionPopupSelectedIndex))
@@ -3955,6 +3992,7 @@ public final class WorkspaceController {
         state.composerEditor.insertText(insertion, replacementRangeUTF16: nsRange)
         state.mentionPopupDismissedForQuery = nil
         state.mentionPopupSelectedIndex = 0
+        state.mentionPopupScrollY = 0
         state.mentionBypassActive = false
         setFocus(.composer)
         state.markDirty()
@@ -3965,6 +4003,7 @@ public final class WorkspaceController {
         guard let match = state.activeMentionAutocomplete else { return }
         state.mentionPopupDismissedForQuery = match.fullPrefixBeforeCaret
         state.mentionPopupSelectedIndex = 0
+        state.mentionPopupScrollY = 0
         state.markDirty()
     }
 
@@ -3975,12 +4014,34 @@ public final class WorkspaceController {
         guard !fromVoice else { return false }
         guard state.pendingAttachments.isEmpty else { return false }
         guard !state.mentionBypassActive else { return false }
-        guard state.activeSessionSupportsInlineMentions else { return false }
-        guard let sid = state.activeSessionId, !sid.isEmpty, !sid.hasPrefix("offline-") else { return false }
+        guard state.exactActiveSessionEligibleForMentions else { return false }
+        guard let sid = state.exactActiveSession?.id, !sid.isEmpty else { return false }
         guard let parsed = state.activeLeadingMentionParse else { return false }
-        guard let client else { return false }
+
+        // NEVER silently reroute an explicitly addressed `@Model` prompt into the parent session
+        // if the host doesn't support inline mentions — require explicit bypass toggle instead.
+        guard state.inlineMentionsSupported else {
+            let parentName = InlineMentionHelper.backendDisplayName(state.exactActiveSession?.backend)
+            state.composerStatusNote = "Host doesn’t support @mentions — click Send to \(parentName) instead"
+            state.composerStatusExpiry = state.elapsedTime + 3.5
+            state.markDirty()
+            return true
+        }
+        guard client != nil else { return false }
 
         let clientId = "mention-\(UUID().uuidString)"
+        dispatchInlineMentionSubmission(sessionId: sid, parsed: parsed, clientId: clientId, clearComposer: true)
+        return true
+    }
+
+    private func dispatchInlineMentionSubmission(
+        sessionId sid: String,
+        parsed: ParsedLeadingMentions,
+        clientId: String,
+        clearComposer: Bool
+    ) {
+        guard let client else { return }
+
         let nowMs = Date().timeIntervalSince1970 * 1000.0
         let optimisticRecords: [InlineMentionRecordModel] = parsed.targets.enumerated().map { idx, spec in
             InlineMentionRecordModel(
@@ -4005,12 +4066,17 @@ public final class WorkspaceController {
             )
         }
         state.inlineMentionOptimisticByClientId[clientId] = optimisticRecords
-        state.composerEditor.clear()
-        state.composerContainsRepoCode = false
-        state.composerHeightPt = 44
+        state.failedMentionDraftBySession.removeValue(forKey: sid)
+        if clearComposer {
+            // Preserve undo stack while clearing via `setText("", recordUndo: true)` so Cmd+Z works even mid-flight!
+            state.composerEditor.setText("", selectEnd: true, recordUndo: true)
+            state.composerContainsRepoCode = false
+            state.composerHeightPt = 44
+        }
         state.mentionBypassActive = false
         state.mentionPopupDismissedForQuery = nil
         state.mentionPopupSelectedIndex = 0
+        state.mentionPopupScrollY = 0
         state.markDirty()
 
         let pinnedHostGen = client.currentHostSwitchGen
@@ -4028,13 +4094,24 @@ public final class WorkspaceController {
                       client.currentHostSwitchGen == pinnedHostGen else { return }
                 ctrl.state.inlineMentionOptimisticByClientId.removeValue(forKey: clientId)
                 if !res.ok {
-                    ctrl.state.composerStatusNote = res.message
-                    ctrl.state.composerStatusExpiry = ctrl.state.elapsedTime + 3.5
+                    // Never lose the user's draft on 409 busy or transport failure, and scope errors strictly to `sid`!
+                    if ctrl.state.activeSessionId == sid
+                        && ctrl.state.composerEditor.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        ctrl.state.composerEditor.setText(parsed.rawInput, selectEnd: true, recordUndo: true)
+                        ctrl.state.composerStatusNote = res.message
+                        ctrl.state.composerStatusExpiry = ctrl.state.elapsedTime + 3.8
+                    } else {
+                        ctrl.state.failedMentionDraftBySession[sid] = FailedInlineMentionDraft(
+                            clientId: clientId,
+                            sessionId: sid,
+                            rawInput: parsed.rawInput,
+                            errorMessage: res.message
+                        )
+                    }
                     ctrl.state.markDirty()
                 }
             }
         }
-        return true
     }
 
     // MARK: - Routines Surface Actions & Live Schedule Parsing

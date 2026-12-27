@@ -319,11 +319,12 @@ public enum KeyEventRouter {
         if event.keyCode == keyTab
             && event.noMeaningfulMods
             && !env.hasMarkedText {
-            // Strictly gated `@` mention autocomplete `Tab` acceptance when composer is focused & popup is visible
+            // Strictly gated `@` mention autocomplete `Tab` acceptance ONLY when composer is focused & popup is actually rendered
             if activeScope == .main
                 && !flags.contains(.shift)
+                && !palette.isOpen
                 && state.focusTarget == .composer
-                && state.isMentionPopupVisible
+                && state.isMentionPopupEffectivelyVisible
                 && !state.composerEditor.hasMarkedText {
                 if controller.acceptSelectedMentionAutocomplete() {
                     return .handled(resetCaret: true)
@@ -965,9 +966,10 @@ public enum KeyEventRouter {
                 controller.setFocus(.composer)
             }
             // Strictly gated `@` mention autocomplete keyboard navigation (`↑`/`↓`/`Return`/`Escape`)
-            // ONLY when composer is focused AND mention popup is visible (never hijacking ⌘K, Settings, Flow, or normal multiline typing!).
+            // ONLY when composer is focused AND mention popup is effectively visible (never hijacking ⌘K, Settings, Flow, ambient, or normal multiline typing!).
             if state.focusTarget == .composer
-                && state.isMentionPopupVisible
+                && !palette.isOpen
+                && state.isMentionPopupEffectivelyVisible
                 && !state.composerEditor.hasMarkedText
                 && !env.hasMarkedText {
                 if event.keyCode == keyUp && event.noMeaningfulMods && !flags.contains(.shift) {

@@ -1,13 +1,13 @@
 import Foundation
 import simd
 
-// MARK: - Canonical Inline Mentions Models & Catalog (Matches PR 1 contract byte-for-byte; 100% AppKit/UIKit/SwiftUI-free)
+// MARK: - Canonical Inline Mentions Models & Catalog (Matches shared/mentions.ts byte-for-byte; 100% AppKit/UIKit/SwiftUI-free)
 
 public struct InlineMentionHandleSpec: Equatable, Sendable, Hashable {
     public let handle: String      // Canonical display handle, e.g. "@Codex"
     public let backend: String     // "claude" | "codex" | "antigravity"
-    public let model: String?      // Optional model alias, e.g. "opus", "astra", "pro"
-    public let subtitle: String    // Calm sentence-case role/hint shown in autocomplete popup
+    public let model: String?      // Optional model hint, e.g. "opus", "astra", "pro"
+    public let subtitle: String    // Canonical human-readable description matching shared/mentions.ts
 
     public init(handle: String, backend: String, model: String? = nil, subtitle: String) {
         self.handle = handle
@@ -21,9 +21,9 @@ public struct InlineMentionHandleSpec: Equatable, Sendable, Hashable {
         return stripped.lowercased()
     }
 
-    /// Deduplication key matching canonical target resolution (`backend` + optional `model`).
+    /// Deduplication key matching canonical target resolution (`backend` + optional `modelHint`).
     public var targetKey: String {
-        "\(backend.lowercased())::\((model ?? "").lowercased())"
+        "\(backend.lowercased()):\((model ?? "").lowercased())"
     }
 }
 
@@ -51,7 +51,7 @@ public struct MentionAutocompleteMatch: Equatable, Sendable {
     public let replaceRangeUTF16: Range<Int>
     /// Already-completed leading handle(s) preceding this `@` token (0 or 1).
     public let existingTargets: [InlineMentionHandleSpec]
-    /// Filtered candidate handles matching `query` (excluding already-selected targets).
+    /// Filtered candidate handles matching `query` (excluding already-selected target).
     public let candidates: [InlineMentionHandleSpec]
     /// Full prefix string before caret so Escape dismissal can suppress re-opening until edited.
     public let fullPrefixBeforeCaret: String
@@ -75,18 +75,18 @@ public enum InlineMentionHelper {
     /// Maximum distinct cross-model inline mentions parsed from a single prompt.
     public static let maxTargetsPerPrompt: Int = 2
 
-    /// Canonical handle catalog matching PR 1 byte-for-byte.
+    /// Canonical handle catalog matching `shared/mentions.ts` byte-for-byte in order, aliases, backends, model hints, and descriptions.
     public static let catalog: [InlineMentionHandleSpec] = [
-        InlineMentionHandleSpec(handle: "@Codex", backend: "codex", model: nil, subtitle: "Second opinion"),
-        InlineMentionHandleSpec(handle: "@Astra", backend: "codex", model: "astra", subtitle: "Deep audit"),
-        InlineMentionHandleSpec(handle: "@Claude", backend: "claude", model: nil, subtitle: "Second opinion"),
-        InlineMentionHandleSpec(handle: "@Opus", backend: "claude", model: "opus", subtitle: "Deep reasoning"),
-        InlineMentionHandleSpec(handle: "@Gemini", backend: "antigravity", model: nil, subtitle: "Second opinion"),
-        InlineMentionHandleSpec(handle: "@Pro", backend: "antigravity", model: "pro", subtitle: "Deep reasoning"),
-        InlineMentionHandleSpec(handle: "@Sonnet", backend: "claude", model: "sonnet", subtitle: "Fast & thorough"),
-        InlineMentionHandleSpec(handle: "@Sol", backend: "codex", model: "sol", subtitle: "Quick review"),
-        InlineMentionHandleSpec(handle: "@Flash", backend: "antigravity", model: "flash", subtitle: "Fast answer"),
-        InlineMentionHandleSpec(handle: "@Antigravity", backend: "antigravity", model: nil, subtitle: "Gemini agent")
+        InlineMentionHandleSpec(handle: "@Claude", backend: "claude", model: nil, subtitle: "Claude Code · default model"),
+        InlineMentionHandleSpec(handle: "@Opus", backend: "claude", model: "opus", subtitle: "Claude Opus"),
+        InlineMentionHandleSpec(handle: "@Sonnet", backend: "claude", model: "sonnet", subtitle: "Claude Sonnet"),
+        InlineMentionHandleSpec(handle: "@Codex", backend: "codex", model: nil, subtitle: "Codex · default model"),
+        InlineMentionHandleSpec(handle: "@Astra", backend: "codex", model: "astra", subtitle: "Codex Astra"),
+        InlineMentionHandleSpec(handle: "@Sol", backend: "codex", model: "sol", subtitle: "Codex Sol"),
+        InlineMentionHandleSpec(handle: "@Gemini", backend: "antigravity", model: nil, subtitle: "Gemini · Antigravity"),
+        InlineMentionHandleSpec(handle: "@Antigravity", backend: "antigravity", model: nil, subtitle: "Antigravity · Gemini"),
+        InlineMentionHandleSpec(handle: "@Pro", backend: "antigravity", model: "pro", subtitle: "Gemini Pro"),
+        InlineMentionHandleSpec(handle: "@Flash", backend: "antigravity", model: "flash", subtitle: "Gemini Flash")
     ]
 
     private static let catalogByLowerName: [String: InlineMentionHandleSpec] = {
@@ -104,181 +104,199 @@ public enum InlineMentionHelper {
         return catalogByLowerName[bare.lowercased()]
     }
 
-    private static func isHandleWordChar(_ ch: Character) -> Bool {
+    private static func isAsciiLetter(_ ch: Character) -> Bool {
+        guard let scalar = ch.unicodeScalars.first, ch.unicodeScalars.count == 1 else { return false }
+        return (scalar.value >= 0x41 && scalar.value <= 0x5A) // A-Z
+            || (scalar.value >= 0x61 && scalar.value <= 0x7A) // a-z
+    }
+
+    private static func isHandleBodyChar(_ ch: Character) -> Bool {
         guard let scalar = ch.unicodeScalars.first, ch.unicodeScalars.count == 1 else { return false }
         return (scalar.value >= 0x41 && scalar.value <= 0x5A) // A-Z
             || (scalar.value >= 0x61 && scalar.value <= 0x7A) // a-z
             || (scalar.value >= 0x30 && scalar.value <= 0x39) // 0-9
             || scalar.value == 0x5F                           // _
-    }
-
-    private static func isHorizontalWhitespace(_ ch: Character) -> Bool {
-        ch == " " || ch == "\t"
+            || scalar.value == 0x2D                           // -
     }
 
     private static func isAnyWhitespace(_ ch: Character) -> Bool {
         ch.isWhitespace || ch.isNewline
     }
 
-    /// Parses 1 or 2 consecutive leading `@Handle` tokens (case-insensitive, strict word boundary)
-    /// followed by whitespace (or optional `:`/`,` + whitespace) and a non-empty question.
+    /// Matches `LEADING_HANDLE_RE = /^@([A-Za-z][A-Za-z0-9_-]*)(?:[:,])?(?:\s+|$)/` at `start` of `str`.
+    /// Returns the matched lowercase alias and the index immediately after the consumed match, or `nil`.
+    private static func matchLeadingHandleToken(in str: String, from start: String.Index) -> (alias: String, nextIndex: String.Index)? {
+        guard start < str.endIndex, str[start] == "@" else { return nil }
+        let afterAt = str.index(after: start)
+        guard afterAt < str.endIndex, isAsciiLetter(str[afterAt]) else { return nil }
+
+        var wordEnd = str.index(after: afterAt)
+        while wordEnd < str.endIndex && isHandleBodyChar(str[wordEnd]) {
+            wordEnd = str.index(after: wordEnd)
+        }
+
+        var idx = wordEnd
+        if idx < str.endIndex && (str[idx] == ":" || str[idx] == ",") {
+            idx = str.index(after: idx)
+        }
+
+        // Must be followed by `\s+` or `$` (end of string)
+        if idx < str.endIndex {
+            guard isAnyWhitespace(str[idx]) else { return nil }
+            while idx < str.endIndex && isAnyWhitespace(str[idx]) {
+                idx = str.index(after: idx)
+            }
+        }
+
+        let alias = String(str[afterAt..<wordEnd]).lowercased()
+        return (alias, idx)
+    }
+
+    /// Parses 1 or 2 consecutive leading `@Handle` tokens matching `shared/mentions.ts:parseLeadingMentions` 1-to-1.
     ///
-    /// Never matches:
-    /// - Emails (`foo@codex.com`, `@codex.com hi`)
-    /// - Mid-sentence mentions (`please ask @Codex`, `check @MainActor`)
-    /// - Unknown leading handles (`@MainActor func foo()`)
-    /// - Bare handles with empty question (`@Codex`, `@Codex:`, `@Codex @Gemini`)
+    /// - Stops consuming handles cleanly on any non-handle token after >=1 valid target and preserves the rest
+    ///   as the question (e.g. `@Codex @Gemini.com check` -> target `@Codex`, prompt `@Gemini.com check`;
+    ///   `@Codex @Gemini-test compare` -> target `@Codex`, prompt `@Gemini-test compare`).
+    /// - Rejects emails (`foo@codex.com`), dotted domains (`@codex.com`), mid-sentence mentions, unknown
+    ///   first handles (`@MainActor`), and bare handles with no question (`@Codex`, `@Codex @Gemini`).
+    /// - Deduplicates by `(backend, model)` and caps at 2 targets per prompt.
     public static func parseLeadingMentions(_ raw: String) -> ParsedLeadingMentions? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.hasPrefix("@") else { return nil }
 
-        var idx = trimmed.startIndex
-        var seenKeys = Set<String>()
         var targets: [InlineMentionHandleSpec] = []
+        var seenKeys = Set<String>()
+        var pos = trimmed.startIndex
 
-        while idx < trimmed.endIndex && trimmed[idx] == "@" {
-            let afterAt = trimmed.index(after: idx)
-            var wordEnd = afterAt
-            while wordEnd < trimmed.endIndex && isHandleWordChar(trimmed[wordEnd]) {
-                wordEnd = trimmed.index(after: wordEnd)
-            }
-            guard wordEnd > afterAt else {
-                // Bare "@" with no word
+        while pos < trimmed.endIndex {
+            guard let matched = matchLeadingHandleToken(in: trimmed, from: pos) else {
                 break
             }
-            let word = String(trimmed[afterAt..<wordEnd]).lowercased()
-            guard let spec = catalogByLowerName[word] else {
-                // Unknown handle: if at the very start -> not a mention; if after valid target(s) -> part of prompt
+            guard let spec = catalogByLowerName[matched.alias] else {
+                // Unknown leading handle: reject completely if no valid target matched yet;
+                // otherwise stop consuming handles so `@MainActor` / `@Gemini-test` remains part of the question.
+                if targets.isEmpty { return nil }
                 break
             }
 
-            // Strict word boundary after handle: must be whitespace, or optional `:`/`,` followed by whitespace.
-            var nextIdx = wordEnd
-            if nextIdx < trimmed.endIndex && (trimmed[nextIdx] == ":" || trimmed[nextIdx] == ",") {
-                nextIdx = trimmed.index(after: nextIdx)
-            }
-            // Must have at least one whitespace character separating handle from the rest (rejects `@codex.com` and bare `@Codex`).
-            guard nextIdx < trimmed.endIndex && isAnyWhitespace(trimmed[nextIdx]) else {
-                if targets.isEmpty {
-                    return nil
-                }
-                // If this was a trailing handle with no prompt after it (e.g. `@Codex @Gemini`), stop and let empty-prompt guard reject it.
-                return nil
-            }
-
-            while nextIdx < trimmed.endIndex && isAnyWhitespace(trimmed[nextIdx]) {
-                nextIdx = trimmed.index(after: nextIdx)
-            }
-
-            if !seenKeys.contains(spec.targetKey) {
+            if !seenKeys.contains(spec.targetKey) && targets.count < maxTargetsPerPrompt {
                 seenKeys.insert(spec.targetKey)
-                if targets.count < maxTargetsPerPrompt {
-                    targets.append(spec)
-                }
+                targets.append(spec)
             }
-            idx = nextIdx
+            pos = matched.nextIndex
         }
 
         guard !targets.isEmpty else { return nil }
-        let prompt = String(trimmed[idx...]).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !prompt.isEmpty else { return nil }
+        let question = String(trimmed[pos...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !question.isEmpty else { return nil }
 
-        return ParsedLeadingMentions(targets: targets, prompt: prompt, rawInput: trimmed)
+        return ParsedLeadingMentions(targets: targets, prompt: question, rawInput: raw)
     }
 
-    /// Detects an active leading `@` autocomplete trigger right before the caret (either at the start
-    /// of the composer or right after a first valid leading `@Handle `), returning filtered candidate
-    /// handles and the exact UTF-16 range to replace.
+    /// Matches a live `@` model autocomplete query right before the caret, matching `shared/mentions.ts:matchMentionQuery` 1-to-1:
+    /// - `FIRST_QUERY_RE = /^(\s*)@([A-Za-z0-9_-]*)$/`
+    /// - `SECOND_QUERY_RE = /^(\s*@([A-Za-z][A-Za-z0-9_-]*)(?:[:,])?\s+)@([A-Za-z0-9_-]*)$/`
+    /// Note: `\s` matches horizontal whitespace AND newlines (so `@Codex\n@ge` triggers cleanly),
+    /// while 2 completed handles (`@Codex @Codex @` or `@Codex @Gemini @`) never trigger.
     public static func matchMentionAutocomplete(textBeforeCaret: String) -> MentionAutocompleteMatch? {
-        guard !textBeforeCaret.isEmpty else { return nil }
-        // Never trigger after a newline in the leading prefix
-        guard !textBeforeCaret.contains("\n"), !textBeforeCaret.contains("\r") else { return nil }
+        guard !textBeforeCaret.isEmpty, textBeforeCaret.contains("@") else { return nil }
 
+        // 1. Check FIRST_QUERY_RE: `^(\s*)@([A-Za-z0-9_-]*)$`
         var idx = textBeforeCaret.startIndex
-        while idx < textBeforeCaret.endIndex && isHorizontalWhitespace(textBeforeCaret[idx]) {
+        while idx < textBeforeCaret.endIndex && isAnyWhitespace(textBeforeCaret[idx]) {
             idx = textBeforeCaret.index(after: idx)
         }
-        guard idx < textBeforeCaret.endIndex && textBeforeCaret[idx] == "@" else {
+        guard idx < textBeforeCaret.endIndex, textBeforeCaret[idx] == "@" else {
             return nil
         }
 
-        var existingTargets: [InlineMentionHandleSpec] = []
-        var existingKeys = Set<String>()
-
-        while idx < textBeforeCaret.endIndex {
-            guard textBeforeCaret[idx] == "@" else {
-                return nil
-            }
-            let tokenStart = idx
-            let afterAt = textBeforeCaret.index(after: idx)
-            var wordEnd = afterAt
-            while wordEnd < textBeforeCaret.endIndex && isHandleWordChar(textBeforeCaret[wordEnd]) {
-                wordEnd = textBeforeCaret.index(after: wordEnd)
-            }
-
-            // If we reached the caret right after `@<query>`, this is our live autocomplete trigger!
-            if wordEnd == textBeforeCaret.endIndex {
-                // Enforce 2-target cap: don't suggest a 3rd handle after 2 distinct leading handles.
-                guard existingTargets.count < maxTargetsPerPrompt else { return nil }
-                let query = String(textBeforeCaret[afterAt..<wordEnd])
-                let candidates = filterCandidates(query: query, excludingKeys: existingKeys)
-                guard !candidates.isEmpty else { return nil }
-                let loUTF16 = textBeforeCaret.utf16.distance(from: textBeforeCaret.utf16.startIndex, to: tokenStart)
-                let hiUTF16 = textBeforeCaret.utf16.count
-                return MentionAutocompleteMatch(
-                    query: query,
-                    replaceRangeUTF16: loUTF16..<hiUTF16,
-                    existingTargets: existingTargets,
-                    candidates: candidates,
-                    fullPrefixBeforeCaret: textBeforeCaret
-                )
-            }
-
-            // Otherwise, this `@word` must be a completed valid leading handle followed by separator + whitespace.
-            guard wordEnd > afterAt else { return nil }
-            let word = String(textBeforeCaret[afterAt..<wordEnd]).lowercased()
-            guard let spec = catalogByLowerName[word] else { return nil }
-
-            var sepIdx = wordEnd
-            if sepIdx < textBeforeCaret.endIndex && (textBeforeCaret[sepIdx] == ":" || textBeforeCaret[sepIdx] == ",") {
-                sepIdx = textBeforeCaret.index(after: sepIdx)
-            }
-            guard sepIdx < textBeforeCaret.endIndex && isHorizontalWhitespace(textBeforeCaret[sepIdx]) else {
-                return nil
-            }
-            while sepIdx < textBeforeCaret.endIndex && isHorizontalWhitespace(textBeforeCaret[sepIdx]) {
-                sepIdx = textBeforeCaret.index(after: sepIdx)
-            }
-            if !existingKeys.contains(spec.targetKey) {
-                existingKeys.insert(spec.targetKey)
-                existingTargets.append(spec)
-            }
-            if existingTargets.count >= maxTargetsPerPrompt {
-                return nil
-            }
-            idx = sepIdx
+        let firstAtIdx = idx
+        let afterFirstAt = textBeforeCaret.index(after: firstAtIdx)
+        var firstWordEnd = afterFirstAt
+        while firstWordEnd < textBeforeCaret.endIndex && isHandleBodyChar(textBeforeCaret[firstWordEnd]) {
+            firstWordEnd = textBeforeCaret.index(after: firstWordEnd)
         }
 
-        return nil
-    }
-
-    private static func filterCandidates(query: String, excludingKeys: Set<String>) -> [InlineMentionHandleSpec] {
-        let eligible = catalog.filter { !excludingKeys.contains($0.targetKey) }
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if q.isEmpty {
-            return eligible
-        }
-        let prefixMatches = eligible.filter { $0.bareNameLowercased.hasPrefix(q) }
-        guard q.count >= 2 else { return prefixMatches }
-        let prefixHandles = Set(prefixMatches.map(\.handle))
-        let secondaryMatches = eligible.filter { spec in
-            !prefixHandles.contains(spec.handle) && (
-                spec.bareNameLowercased.contains(q)
-                || spec.backend.lowercased().hasPrefix(q)
-                || (spec.model?.lowercased().hasPrefix(q) ?? false)
+        if firstWordEnd == textBeforeCaret.endIndex {
+            let query = String(textBeforeCaret[afterFirstAt..<firstWordEnd])
+            let candidates = filterCandidates(query: query, excludeKey: nil)
+            guard !candidates.isEmpty else { return nil }
+            let loUTF16 = textBeforeCaret.utf16.distance(from: textBeforeCaret.utf16.startIndex, to: firstAtIdx)
+            return MentionAutocompleteMatch(
+                query: query,
+                replaceRangeUTF16: loUTF16..<textBeforeCaret.utf16.count,
+                existingTargets: [],
+                candidates: candidates,
+                fullPrefixBeforeCaret: textBeforeCaret
             )
         }
-        return prefixMatches + secondaryMatches
+
+        // 2. Check SECOND_QUERY_RE: `^(\s*@([A-Za-z][A-Za-z0-9_-]*)(?:[:,])?\s+)@([A-Za-z0-9_-]*)$`
+        guard afterFirstAt < firstWordEnd, isAsciiLetter(textBeforeCaret[afterFirstAt]) else {
+            return nil
+        }
+        let firstAlias = String(textBeforeCaret[afterFirstAt..<firstWordEnd]).lowercased()
+        guard let firstSpec = catalogByLowerName[firstAlias] else {
+            return nil
+        }
+
+        var sepIdx = firstWordEnd
+        if sepIdx < textBeforeCaret.endIndex && (textBeforeCaret[sepIdx] == ":" || textBeforeCaret[sepIdx] == ",") {
+            sepIdx = textBeforeCaret.index(after: sepIdx)
+        }
+        guard sepIdx < textBeforeCaret.endIndex, isAnyWhitespace(textBeforeCaret[sepIdx]) else {
+            return nil
+        }
+        while sepIdx < textBeforeCaret.endIndex && isAnyWhitespace(textBeforeCaret[sepIdx]) {
+            sepIdx = textBeforeCaret.index(after: sepIdx)
+        }
+
+        guard sepIdx < textBeforeCaret.endIndex, textBeforeCaret[sepIdx] == "@" else {
+            return nil
+        }
+        let secondAtIdx = sepIdx
+        let afterSecondAt = textBeforeCaret.index(after: secondAtIdx)
+        var secondWordEnd = afterSecondAt
+        while secondWordEnd < textBeforeCaret.endIndex && isHandleBodyChar(textBeforeCaret[secondWordEnd]) {
+            secondWordEnd = textBeforeCaret.index(after: secondWordEnd)
+        }
+        guard secondWordEnd == textBeforeCaret.endIndex else {
+            return nil
+        }
+
+        let query = String(textBeforeCaret[afterSecondAt..<secondWordEnd])
+        let candidates = filterCandidates(query: query, excludeKey: firstSpec.targetKey)
+        guard !candidates.isEmpty else { return nil }
+        let loUTF16 = textBeforeCaret.utf16.distance(from: textBeforeCaret.utf16.startIndex, to: secondAtIdx)
+        return MentionAutocompleteMatch(
+            query: query,
+            replaceRangeUTF16: loUTF16..<textBeforeCaret.utf16.count,
+            existingTargets: [firstSpec],
+            candidates: candidates,
+            fullPrefixBeforeCaret: textBeforeCaret
+        )
+    }
+
+    private static func filterCandidates(query: String, excludeKey: String?) -> [InlineMentionHandleSpec] {
+        let pool = excludeKey.map { key in catalog.filter { $0.targetKey != key } } ?? catalog
+        let q = query.lowercased()
+        if q.isEmpty {
+            return pool
+        }
+        var startsAlias: [InlineMentionHandleSpec] = []
+        var startsBackend: [InlineMentionHandleSpec] = []
+        var includes: [InlineMentionHandleSpec] = []
+
+        for spec in pool {
+            if spec.bareNameLowercased.hasPrefix(q) {
+                startsAlias.append(spec)
+            } else if spec.backend.lowercased().hasPrefix(q) {
+                startsBackend.append(spec)
+            } else if spec.bareNameLowercased.contains(q) || spec.subtitle.lowercased().contains(q) {
+                includes.append(spec)
+            }
+        }
+        return startsAlias + startsBackend + includes
     }
 
     public static func backendDisplayName(_ backend: String?) -> String {
@@ -287,6 +305,22 @@ public enum InlineMentionHelper {
         case "antigravity", "gemini": return "Gemini"
         default: return "Claude"
         }
+    }
+
+    /// True when the parent session status represents a non-running / exited runner requiring explicit resume.
+    public static func isParentSessionExited(status: String?) -> Bool {
+        switch (status ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "not-running", "exited", "ended", "stopped", "dead":
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Deterministic stable forwarding `clientId` per mention so retries after dropped HTTP responses
+    /// always honor server-side idempotency and never deliver duplicate messages.
+    public static func forwardClientId(for mentionId: String) -> String {
+        "mention-fwd-\(mentionId)"
     }
 }
 
@@ -443,6 +477,22 @@ public struct InlineMentionRecordModel: Identifiable, Equatable, Sendable, Codab
     }
 }
 
+// MARK: - Pending / Failed Draft Recovery Models
+
+public struct FailedInlineMentionDraft: Equatable, Sendable {
+    public let clientId: String
+    public let sessionId: String
+    public let rawInput: String
+    public let errorMessage: String
+
+    public init(clientId: String, sessionId: String, rawInput: String, errorMessage: String) {
+        self.clientId = clientId
+        self.sessionId = sessionId
+        self.rawInput = rawInput
+        self.errorMessage = errorMessage
+    }
+}
+
 // MARK: - Response Envelopes & Mutation Results
 
 public struct InlineMentionsListResponseModel: Equatable, Sendable, Codable {
@@ -477,10 +527,11 @@ public struct InlineMentionForwardResponseModel: Equatable, Sendable, Codable {
     public let mention: InlineMentionRecordModel?
     public let delivered: Bool
     public let needsResume: Bool?
+    public let code: String?
     public let error: String?
 
     private enum CodingKeys: String, CodingKey {
-        case mention, delivered, needsResume, error
+        case mention, delivered, needsResume, code, error
     }
 
     public init(from decoder: Decoder) throws {
@@ -488,6 +539,7 @@ public struct InlineMentionForwardResponseModel: Equatable, Sendable, Codable {
         self.mention = try c.decodeIfPresent(InlineMentionRecordModel.self, forKey: .mention)
         self.delivered = try c.decodeIfPresent(Bool.self, forKey: .delivered) ?? false
         self.needsResume = try c.decodeIfPresent(Bool.self, forKey: .needsResume)
+        self.code = try c.decodeIfPresent(String.self, forKey: .code)
         self.error = try c.decodeIfPresent(String.self, forKey: .error)
     }
 }
@@ -585,6 +637,7 @@ public struct InlineMentionVisualPalette: Equatable, Sendable {
     public let mutedInk: SIMD4<Float>
     public let goodInk: SIMD4<Float>
     public let badInk: SIMD4<Float>
+    public let linkInk: SIMD4<Float>
     public let popoverRowHoverFill: SIMD4<Float>
     public let chipFill: SIMD4<Float>
 
@@ -635,6 +688,11 @@ public struct InlineMentionVisualPalette: Equatable, Sendable {
                 SIMD4<Float>(0.68, 0.12, 0.18, 0.98),
                 light
             ),
+            linkInk: mixColor(
+                SIMD4<Float>(0.62, 0.80, 1.00, 0.98),
+                SIMD4<Float>(0.07, 0.30, 0.66, 0.98),
+                light
+            ),
             popoverRowHoverFill: mixColor(
                 SIMD4<Float>(1.0, 1.0, 1.0, 0.115),
                 SIMD4<Float>(0.07, 0.07, 0.09, 0.085),
@@ -682,9 +740,24 @@ public struct InlineMentionVisualPalette: Equatable, Sendable {
 // MARK: - Inline Mentions Client API Extension (100% AppKit-Free)
 
 public extension SuperspaceClient {
+    /// Returns true ONLY when an HTTP 404/501 indicates an older host without the `/mentions` route
+    /// (never treating a session-specific `"Session not found"` / `"Mention not found"` 404 as host incapability!).
+    internal static func isUnsupportedMentionsRoute(statusCode: Int, data: Data) -> Bool {
+        if statusCode == 501 { return true }
+        guard statusCode == 404 else { return false }
+        if let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           let err = (obj["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            if err.contains("session") || err.contains("mention") || err.contains("parent") {
+                return false
+            }
+        }
+        return true
+    }
+
     /// Fetches non-dismissed inline mentions for `sessionId` via `GET /api/sessions/:id/mentions?includeDismissed=0`.
-    /// Guarded by monotonic per-session `mentionsFetchGen` + `hostSwitchGen` so stale responses never clobber
-    /// newer state or another session, and older hosts returning 404/501 degrade silently with zero error banners.
+    /// Guarded by monotonic `mentionsFetchGen`, `hostSwitchGen`, `sessionSelectionGen`, AND per-session `mentionsMutationGen`
+    /// so stale responses never clobber newer mutations, never disable mentions globally across session switches,
+    /// and never drop newly created cards.
     @discardableResult
     func fetchInlineMentions(sessionId: String, includeDismissed: Bool = false) async -> [InlineMentionRecordModel]? {
         let trimmedSid = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -692,9 +765,10 @@ public extension SuperspaceClient {
         let captured = snapshotRequestContextWithHostGen()
         let ctx = captured.context
         let myHostGen = captured.hostGen
-        let myFetchGen: UInt64 = stateLock.withLock {
+        let (myFetchGen, mySelectionGen, startMutationGen): (UInt64, UInt64, UInt64) = stateLock.withLock {
             mentionsFetchGen &+= 1
-            return mentionsFetchGen
+            let mGen = mentionsMutationGenBySession[trimmedSid] ?? 0
+            return (mentionsFetchGen, sessionSelectionGen, mGen)
         }
         guard let encodedId = Self.encodePathSegment(trimmedSid),
               var comps = URLComponents(
@@ -709,6 +783,7 @@ public extension SuperspaceClient {
         DispatchQueue.main.async { [weak self] in
             guard let self,
                   self.currentHostSwitchGen == myHostGen,
+                  self.isCurrentSelection(generation: mySelectionGen),
                   self.originString == ctx.origin,
                   let s = self.state,
                   s.activeSessionId == trimmedSid else { return }
@@ -720,13 +795,18 @@ public extension SuperspaceClient {
             let (data, resp) = try await ctx.session.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             if code == 404 || code == 501 {
+                let unsupportedRoute = Self.isUnsupportedMentionsRoute(statusCode: code, data: data)
                 DispatchQueue.main.async { [weak self] in
                     guard let self,
                           self.currentHostSwitchGen == myHostGen,
+                          self.isCurrentSelection(generation: mySelectionGen),
                           self.originString == ctx.origin,
-                          let s = self.state else { return }
+                          let s = self.state,
+                          s.activeSessionId == trimmedSid else { return }
                     let allowed = self.stateLock.withLock { () -> Bool in
                         guard self.hostSwitchGen == myHostGen,
+                              self.sessionSelectionGen == mySelectionGen,
+                              (self.mentionsMutationGenBySession[trimmedSid] ?? 0) == startMutationGen,
                               myFetchGen >= (self.lastAppliedMentionsFetchGenBySession[trimmedSid] ?? 0) else {
                             return false
                         }
@@ -734,9 +814,9 @@ public extension SuperspaceClient {
                         return true
                     }
                     guard allowed else { return }
-                    s.inlineMentionsSupported = false
                     s.inlineMentionsLoading = false
-                    if s.activeSessionId == trimmedSid {
+                    if unsupportedRoute {
+                        s.inlineMentionsSupported = false
                         s.inlineMentions = []
                         s.inlineMentionsSessionId = trimmedSid
                         s.mentionPopupDismissedForQuery = nil
@@ -751,6 +831,7 @@ public extension SuperspaceClient {
                 DispatchQueue.main.async { [weak self] in
                     guard let self,
                           self.currentHostSwitchGen == myHostGen,
+                          self.isCurrentSelection(generation: mySelectionGen),
                           self.originString == ctx.origin,
                           let s = self.state,
                           s.activeSessionId == trimmedSid else { return }
@@ -763,17 +844,21 @@ public extension SuperspaceClient {
             DispatchQueue.main.async { [weak self] in
                 guard let self,
                       self.currentHostSwitchGen == myHostGen,
+                      self.isCurrentSelection(generation: mySelectionGen),
                       self.originString == ctx.origin,
-                      let s = self.state else { return }
+                      let s = self.state,
+                      s.activeSessionId == trimmedSid else { return }
                 let allowed = self.stateLock.withLock { () -> Bool in
                     guard self.hostSwitchGen == myHostGen,
+                          self.sessionSelectionGen == mySelectionGen,
+                          (self.mentionsMutationGenBySession[trimmedSid] ?? 0) == startMutationGen,
                           myFetchGen > (self.lastAppliedMentionsFetchGenBySession[trimmedSid] ?? 0) else {
                         return false
                     }
                     self.lastAppliedMentionsFetchGenBySession[trimmedSid] = myFetchGen
                     return true
                 }
-                guard allowed, s.activeSessionId == trimmedSid else { return }
+                guard allowed else { return }
                 s.inlineMentionsSupported = true
                 s.applyFetchedInlineMentions(decoded.mentions, sessionId: trimmedSid, fetchGen: myFetchGen)
             }
@@ -782,6 +867,7 @@ public extension SuperspaceClient {
             DispatchQueue.main.async { [weak self] in
                 guard let self,
                       self.currentHostSwitchGen == myHostGen,
+                      self.isCurrentSelection(generation: mySelectionGen),
                       self.originString == ctx.origin,
                       let s = self.state,
                       s.activeSessionId == trimmedSid else { return }
@@ -811,6 +897,10 @@ public extension SuperspaceClient {
         if let expectedHostGen, expectedHostGen != hostGen {
             return InlineMentionCreateResult(ok: false, message: "Host changed before sending mention.")
         }
+        let mySelectionGen: UInt64 = stateLock.withLock {
+            mentionsMutationGenBySession[trimmedSid, default: 0] &+= 1
+            return sessionSelectionGen
+        }
         guard let encodedId = Self.encodePathSegment(trimmedSid),
               let url = URL(string: "/api/sessions/\(encodedId)/mentions", relativeTo: snap.context.baseURL) else {
             return InlineMentionCreateResult(ok: false, message: "Invalid session identifier.")
@@ -827,31 +917,52 @@ public extension SuperspaceClient {
             let (data, resp) = try await snap.context.session.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             if code == 404 || code == 501 {
+                let unsupportedRoute = Self.isUnsupportedMentionsRoute(statusCode: code, data: data)
+                let errMsg = Self.extractMentionError(
+                    data: data,
+                    decodedError: nil,
+                    fallback: unsupportedRoute ? "This host does not support inline @mentions yet." : "Session not found."
+                )
                 DispatchQueue.main.async { [weak self] in
                     guard let self,
                           self.currentHostSwitchGen == hostGen,
                           self.originString == snap.context.origin,
                           let s = self.state else { return }
-                    s.inlineMentionsSupported = false
+                    if unsupportedRoute && self.isCurrentSelection(generation: mySelectionGen) {
+                        s.inlineMentionsSupported = false
+                    }
                     s.inlineMentionOptimisticByClientId.removeValue(forKey: clientId)
                     s.markDirty()
                 }
                 return InlineMentionCreateResult(
                     ok: false,
-                    unsupported: true,
+                    unsupported: unsupportedRoute,
                     statusCode: code,
-                    message: "This host does not support inline @mentions yet."
+                    message: errMsg
                 )
             }
             if (200..<300).contains(code),
                let decoded = try? JSONDecoder().decode(InlineMentionsListResponseModel.self, from: data) {
+                stateLock.withLock {
+                    if self.hostSwitchGen == hostGen {
+                        mentionsMutationGenBySession[trimmedSid, default: 0] &+= 1
+                    }
+                }
                 DispatchQueue.main.async { [weak self] in
                     guard let self,
                           self.currentHostSwitchGen == hostGen,
                           self.originString == snap.context.origin,
                           let s = self.state else { return }
                     s.inlineMentionOptimisticByClientId.removeValue(forKey: clientId)
-                    if s.activeSessionId == trimmedSid {
+                    let dismissedOptimistic = s.pendingDismissMentionClientIds.remove(clientId) != nil
+                    if dismissedOptimistic {
+                        for m in decoded.mentions {
+                            s.inlineMentionDismissedIds.insert(m.id)
+                            Task { [weak self] in
+                                _ = await self?.dismissInlineMention(sessionId: trimmedSid, mentionId: m.id, expectedHostGen: hostGen)
+                            }
+                        }
+                    } else if s.activeSessionId == trimmedSid {
                         for m in decoded.mentions {
                             s.upsertInlineMentionIfFresh(m)
                         }
@@ -872,6 +983,7 @@ public extension SuperspaceClient {
                       self.originString == snap.context.origin,
                       let s = self.state else { return }
                 s.inlineMentionOptimisticByClientId.removeValue(forKey: clientId)
+                s.pendingDismissMentionClientIds.remove(clientId)
                 s.markDirty()
             }
             return InlineMentionCreateResult(ok: false, statusCode: code, message: errMsg)
@@ -882,6 +994,7 @@ public extension SuperspaceClient {
                       self.originString == snap.context.origin,
                       let s = self.state else { return }
                 s.inlineMentionOptimisticByClientId.removeValue(forKey: clientId)
+                s.pendingDismissMentionClientIds.remove(clientId)
                 s.markDirty()
             }
             return InlineMentionCreateResult(ok: false, message: "Couldn’t reach host to send inline mention.")
@@ -895,7 +1008,7 @@ public extension SuperspaceClient {
         sessionId: String,
         mentionId: String,
         allowResume: Bool = false,
-        clientId: String = UUID().uuidString,
+        clientId: String? = nil,
         expectedHostGen: UInt64? = nil
     ) async -> InlineMentionForwardResult {
         let trimmedSid = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -908,14 +1021,20 @@ public extension SuperspaceClient {
         if let expectedHostGen, expectedHostGen != hostGen {
             return InlineMentionForwardResult(ok: false, message: "Host changed before forwarding mention.")
         }
+        stateLock.withLock {
+            mentionsMutationGenBySession[trimmedSid, default: 0] &+= 1
+        }
         guard let encSid = Self.encodePathSegment(trimmedSid),
               let encMid = Self.encodePathSegment(trimmedMid),
               let url = URL(string: "/api/sessions/\(encSid)/mentions/\(encMid)/forward", relativeTo: snap.context.baseURL) else {
             return InlineMentionForwardResult(ok: false, message: "Invalid mention URL.")
         }
+        let stableClientId = (clientId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? clientId!
+            : InlineMentionHelper.forwardClientId(for: trimmedMid)
         let body: [String: Any] = [
             "allowResume": allowResume,
-            "clientId": clientId
+            "clientId": stableClientId
         ]
         let req = Self.makeAuthenticatedPost(url: url, body: body, context: snap.context)
         do {
@@ -923,6 +1042,11 @@ public extension SuperspaceClient {
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             let decoded = try? JSONDecoder().decode(InlineMentionForwardResponseModel.self, from: data)
             if (200..<300).contains(code) {
+                stateLock.withLock {
+                    if self.hostSwitchGen == hostGen {
+                        mentionsMutationGenBySession[trimmedSid, default: 0] &+= 1
+                    }
+                }
                 if let updated = decoded?.mention {
                     DispatchQueue.main.async { [weak self] in
                         guard let self,
@@ -950,9 +1074,10 @@ public extension SuperspaceClient {
                 decodedError: decoded?.error,
                 fallback: "Couldn’t forward reply (HTTP \(code))"
             )
+            let decodedCode = (decoded?.code ?? "").lowercased()
             let inferredNeedsResume = (decoded?.needsResume == true)
-                || (code == 409 && errMsg.lowercased().contains("resume"))
-                || (code == 409 && errMsg.lowercased().contains("exited"))
+                || (decodedCode == "parent_exited")
+                || (code == 409 && (errMsg.lowercased().contains("resume") || errMsg.lowercased().contains("exited") || errMsg.lowercased().contains("not running")))
             return InlineMentionForwardResult(
                 ok: false,
                 delivered: false,
@@ -983,6 +1108,9 @@ public extension SuperspaceClient {
         if let expectedHostGen, expectedHostGen != hostGen {
             return InlineMentionDismissResult(ok: false, message: "Host changed before dismissing mention.")
         }
+        stateLock.withLock {
+            mentionsMutationGenBySession[trimmedSid, default: 0] &+= 1
+        }
         guard let encSid = Self.encodePathSegment(trimmedSid),
               let encMid = Self.encodePathSegment(trimmedMid),
               let url = URL(string: "/api/sessions/\(encSid)/mentions/\(encMid)/dismiss", relativeTo: snap.context.baseURL) else {
@@ -994,6 +1122,11 @@ public extension SuperspaceClient {
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             let decoded = try? JSONDecoder().decode(InlineMentionSingleResponseModel.self, from: data)
             if (200..<300).contains(code) {
+                stateLock.withLock {
+                    if self.hostSwitchGen == hostGen {
+                        mentionsMutationGenBySession[trimmedSid, default: 0] &+= 1
+                    }
+                }
                 return InlineMentionDismissResult(
                     ok: true,
                     mention: decoded?.mention,
@@ -1013,7 +1146,8 @@ public extension SuperspaceClient {
     }
 
     /// Debounced SSE-triggered refresh for the active session's inline mentions.
-    /// Captures host context, hostSwitchGen, and active sessionId BEFORE the debounce sleep.
+    /// Separates the debounce timer from the in-flight GET task so rapid SSE bursts NEVER cancel an
+    /// active GET or starve live updates; instead, events arriving mid-fetch coalesce into a single trailing refresh.
     internal func scheduleDebouncedMentionsRefresh(forSessionId eventSessionId: String?) {
         let captured = snapshotRequestContextWithHostGen()
         let pinnedHostGen = captured.hostGen
@@ -1028,22 +1162,74 @@ public extension SuperspaceClient {
         }
         guard let sid = targetSid, !sid.isEmpty, !sid.hasPrefix("offline-") else { return }
 
-        let prevTask: Task<Void, Never>? = stateLock.withLock {
+        let prevTimer: Task<Void, Never>? = stateLock.withLock {
+            if mentionsInFlightRefreshBySession[sid] != nil {
+                mentionsNeedsTrailingRefreshBySession.insert(sid)
+                return nil
+            }
             let old = mentionsDebounceTask
             mentionsDebounceTask = Task { [weak self] in
                 try? await Task.sleep(nanoseconds: 100_000_000)
                 guard !Task.isCancelled, let self else { return }
-                guard self.currentHostSwitchGen == pinnedHostGen,
-                      self.originString == pinnedOrigin,
-                      self.isCurrentSelection(generation: pinnedSelectionGen),
-                      self.currentActiveSessionId == sid else {
-                    return
-                }
-                _ = await self.fetchInlineMentions(sessionId: sid)
+                self.launchCoalescedMentionsRefresh(
+                    sessionId: sid,
+                    pinnedHostGen: pinnedHostGen,
+                    pinnedOrigin: pinnedOrigin,
+                    pinnedSelectionGen: pinnedSelectionGen
+                )
             }
             return old
         }
-        prevTask?.cancel()
+        prevTimer?.cancel()
+    }
+
+    private func launchCoalescedMentionsRefresh(
+        sessionId sid: String,
+        pinnedHostGen: UInt64,
+        pinnedOrigin: String,
+        pinnedSelectionGen: UInt64
+    ) {
+        let shouldLaunch: Bool = stateLock.withLock {
+            guard self.hostSwitchGen == pinnedHostGen,
+                  self.sessionSelectionGen == pinnedSelectionGen,
+                  self._activeSessionId == sid else {
+                return false
+            }
+            if mentionsInFlightRefreshBySession[sid] != nil {
+                mentionsNeedsTrailingRefreshBySession.insert(sid)
+                return false
+            }
+            return true
+        }
+        guard shouldLaunch, self.originString == pinnedOrigin else { return }
+
+        let fetchTask = Task<Void, Never> { [weak self] in
+            guard let self else { return }
+            defer {
+                var needsTrailing = false
+                self.stateLock.withLock {
+                    self.mentionsInFlightRefreshBySession.removeValue(forKey: sid)
+                    if self.mentionsNeedsTrailingRefreshBySession.remove(sid) != nil,
+                       self.hostSwitchGen == pinnedHostGen,
+                       self.sessionSelectionGen == pinnedSelectionGen,
+                       self._activeSessionId == sid {
+                        needsTrailing = true
+                    }
+                }
+                if needsTrailing {
+                    self.launchCoalescedMentionsRefresh(
+                        sessionId: sid,
+                        pinnedHostGen: pinnedHostGen,
+                        pinnedOrigin: pinnedOrigin,
+                        pinnedSelectionGen: pinnedSelectionGen
+                    )
+                }
+            }
+            _ = await self.fetchInlineMentions(sessionId: sid)
+        }
+        stateLock.withLock {
+            mentionsInFlightRefreshBySession[sid] = fetchTask
+        }
     }
 
     private static func extractMentionError(data: Data, decodedError: String?, fallback: String) -> String {

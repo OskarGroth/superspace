@@ -5988,6 +5988,14 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
 
         let docReviewActive = KeyboardFocusNavigator.activeScope(state: state, commandPalette: renderer.commandPalette) == .documentReview
         if let scene = renderer.lastScene {
+            // Dismiss live `@` mention autocomplete popover cleanly when clicking outside both the popup and composer capsule.
+            if state.isMentionPopupEffectivelyVisible {
+                let inPopup = scene.mentionPopupRectPt?.contains(pt) ?? false
+                let inComposer = scene.capsuleRectPt.contains(pt) || scene.composerRectPt.contains(pt)
+                if !inPopup && !inComposer {
+                    controller.dismissMentionPopup()
+                }
+            }
             switch scene.resolveScopedClick(
                 at: pt,
                 commandPaletteOpen: renderer.commandPalette.isOpen,
@@ -6733,6 +6741,16 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         state.noteUserInput()
         state.markDirty()
         let pt = convert(event.locationInWindow, from: nil)
+        if state.isMentionPopupEffectivelyVisible,
+           state.mentionPopupMaxScrollY > 0.5,
+           let popRect = renderer.lastScene?.mentionPopupRectPt,
+           popRect.contains(pt) {
+            let dy = Float(event.hasPreciseScrollingDeltas ? -event.scrollingDeltaY : -event.scrollingDeltaY * 14.0)
+            state.mentionPopupScrollY = max(0, min(state.mentionPopupMaxScrollY, state.mentionPopupScrollY + dy))
+            state.markDirty()
+            requestRender()
+            return
+        }
         let isPrecise = event.hasPreciseScrollingDeltas
         let scrollScale: Double = isPrecise ? 1.0 : 18.0
 

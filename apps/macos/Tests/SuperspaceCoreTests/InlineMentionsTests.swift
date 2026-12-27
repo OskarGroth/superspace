@@ -256,6 +256,21 @@ final class InlineMentionsTests: XCTestCase {
         XCTAssertEqual(midUnknown.targets.map(\.handle), ["@Codex"])
         XCTAssertEqual(midUnknown.prompt, "check @MainActor isolation in Foo.swift")
 
+        // Exact shared/mentions.ts parity: malformed 2nd token stops consuming handles & preserves rest as question!
+        let malformedDot = try XCTUnwrap(InlineMentionHelper.parseLeadingMentions("@Codex @Gemini.com check"))
+        XCTAssertEqual(malformedDot.targets.map(\.handle), ["@Codex"])
+        XCTAssertEqual(malformedDot.prompt, "@Gemini.com check")
+
+        let malformedHyphen = try XCTUnwrap(InlineMentionHelper.parseLeadingMentions("@Codex @Gemini-test compare"))
+        XCTAssertEqual(malformedHyphen.targets.map(\.handle), ["@Codex"])
+        XCTAssertEqual(malformedHyphen.prompt, "@Gemini-test compare")
+
+        // Canonical catalog order matches shared/mentions.ts byte-for-byte
+        XCTAssertEqual(
+            InlineMentionHelper.catalog.map(\.handle),
+            ["@Claude", "@Opus", "@Sonnet", "@Codex", "@Astra", "@Sol", "@Gemini", "@Antigravity", "@Pro", "@Flash"]
+        )
+
         // Reject emails, mid-sentence, unknown handles, and bare handles
         XCTAssertNil(InlineMentionHelper.parseLeadingMentions("foo@codex.com hello"))
         XCTAssertNil(InlineMentionHelper.parseLeadingMentions("@codex.com hello"))
@@ -277,7 +292,7 @@ final class InlineMentionsTests: XCTestCase {
         XCTAssertEqual(bare.replaceRangeUTF16, 0..<1)
         XCTAssertEqual(bare.candidates.count, InlineMentionHelper.catalog.count)
 
-        // Prefix filtering: `@co` -> `@Codex`, `@op` -> `@Opus`, `@ge` -> `@Gemini`, `@c` -> `@Codex`, `@Claude`
+        // Prefix + backend + description filtering matching shared/mentions.ts:124-180
         let co = try XCTUnwrap(InlineMentionHelper.matchMentionAutocomplete(textBeforeCaret: "@co"))
         XCTAssertEqual(co.candidates.first?.handle, "@Codex")
         XCTAssertEqual(co.replaceRangeUTF16, 0..<3)
@@ -286,30 +301,36 @@ final class InlineMentionsTests: XCTestCase {
         XCTAssertEqual(op.candidates.map(\.handle), ["@Opus"])
 
         let ge = try XCTUnwrap(InlineMentionHelper.matchMentionAutocomplete(textBeforeCaret: "@ge"))
-        XCTAssertEqual(ge.candidates.map(\.handle), ["@Gemini"])
+        XCTAssertEqual(ge.candidates.first?.handle, "@Gemini")
+        XCTAssertTrue(ge.candidates.contains(where: { $0.handle == "@Antigravity" }))
 
         let cMatch = try XCTUnwrap(InlineMentionHelper.matchMentionAutocomplete(textBeforeCaret: "@c"))
+        XCTAssertEqual(cMatch.candidates.first?.handle, "@Claude")
         XCTAssertTrue(cMatch.candidates.contains(where: { $0.handle == "@Codex" }))
-        XCTAssertTrue(cMatch.candidates.contains(where: { $0.handle == "@Claude" }))
 
-        // Second handle autocomplete excludes first selected handle
+        // Second handle autocomplete excludes first selected handle & matches canonical 1-char / description semantics
         let second = try XCTUnwrap(InlineMentionHelper.matchMentionAutocomplete(textBeforeCaret: "@Codex @g"))
         XCTAssertEqual(second.existingTargets.map(\.handle), ["@Codex"])
-        XCTAssertEqual(second.candidates.map(\.handle), ["@Gemini"])
+        XCTAssertEqual(second.candidates.first?.handle, "@Gemini")
+        XCTAssertTrue(second.candidates.contains(where: { $0.handle == "@Antigravity" }))
         XCTAssertEqual(second.replaceRangeUTF16, 7..<9)
 
         let secondAll = try XCTUnwrap(InlineMentionHelper.matchMentionAutocomplete(textBeforeCaret: "@Codex @"))
         XCTAssertFalse(secondAll.candidates.contains(where: { $0.handle == "@Codex" }))
 
-        // 2-target cap: no 3rd handle popup
-        XCTAssertNil(InlineMentionHelper.matchMentionAutocomplete(textBeforeCaret: "@Codex @Gemini @"))
+        // Multiline second query (`\s+` matches newline, matching shared/mentions.ts SECOND_QUERY_RE)
+        let multilineSecond = try XCTUnwrap(InlineMentionHelper.matchMentionAutocomplete(textBeforeCaret: "@Codex\n@ge"))
+        XCTAssertEqual(multilineSecond.candidates.first?.handle, "@Gemini")
 
-        // Non-triggers: emails, mid-sentence, unknown query, multiline
+        // 2-target cap & duplicate-prefix: no 3rd handle popup (`@Codex @Gemini @` or `@Codex @Codex @`)
+        XCTAssertNil(InlineMentionHelper.matchMentionAutocomplete(textBeforeCaret: "@Codex @Gemini @"))
+        XCTAssertNil(InlineMentionHelper.matchMentionAutocomplete(textBeforeCaret: "@Codex @Codex @"))
+
+        // Non-triggers: emails, mid-sentence, unknown query
         XCTAssertNil(InlineMentionHelper.matchMentionAutocomplete(textBeforeCaret: "foo@co"))
         XCTAssertNil(InlineMentionHelper.matchMentionAutocomplete(textBeforeCaret: "please ask @co"))
         XCTAssertNil(InlineMentionHelper.matchMentionAutocomplete(textBeforeCaret: "@Codex check @Ma"))
         XCTAssertNil(InlineMentionHelper.matchMentionAutocomplete(textBeforeCaret: "@xyz"))
-        XCTAssertNil(InlineMentionHelper.matchMentionAutocomplete(textBeforeCaret: "@Codex\n@ge"))
     }
 
     // MARK: - 2. Resilient Codable Decoding & Live Loopback HTTP Endpoints + 404 Degradation
@@ -419,13 +440,17 @@ final class InlineMentionsTests: XCTestCase {
         XCTAssertTrue(state.visibleInlineMentions.contains(where: { $0.id == "m-11" }))
         XCTAssertFalse(state.visibleInlineMentions.contains(where: { $0.isOptimisticPlaceholder }))
 
-        // 3. POST /api/sessions/:id/mentions/:mentionId/forward (including needsResume 409 -> retry allowResume: true)
+        // 3. POST /api/sessions/:id/mentions/:mentionId/forward (including code:"parent_exited" 409 -> explicit allowResume: true with IDENTICAL deterministic clientId!)
         var forwardAttempts = 0
+        var forwardClientIds: [String] = []
         server.setHandler { method, path, body in
             if method == "POST" && path == "/api/sessions/sess-1/mentions/m-10/forward" {
                 forwardAttempts += 1
+                if let cid = body["clientId"] as? String {
+                    forwardClientIds.append(cid)
+                }
                 if (body["allowResume"] as? Bool) != true {
-                    return (409, Data("{\"error\":\"Parent session exited\",\"needsResume\":true}".utf8))
+                    return (409, Data("{\"error\":\"Parent session is not running\",\"code\":\"parent_exited\"}".utf8))
                 }
                 return (200, Data("""
                 {"mention":{"id":"m-10","parentSessionId":"sess-1","childSessionId":"child-codex","handle":"@Codex","backend":"codex","prompt":"check auth.ts","rawInput":"@Codex check auth.ts","status":"completed","replyText":"Looks solid — add a nil check on line 42.","forwardedAt":4000,"createdAt":1000,"updatedAt":4000},"delivered":true}
@@ -438,24 +463,35 @@ final class InlineMentionsTests: XCTestCase {
         XCTAssertEqual(forwardAttempts, 1)
         XCTAssertTrue(state.inlineMentionNeedsResumeIds.contains("m-10"))
 
-        controller.handle(action: .inlineMentionAction(.forward(mentionId: "m-10", allowResume: false)))
+        controller.handle(action: .inlineMentionAction(.forward(mentionId: "m-10", allowResume: true)))
         try await Task.sleep(nanoseconds: 180_000_000)
         XCTAssertEqual(forwardAttempts, 2)
+        XCTAssertEqual(forwardClientIds.count, 2)
+        XCTAssertEqual(forwardClientIds[0], forwardClientIds[1], "Forward retries MUST reuse identical deterministic clientId")
+        XCTAssertEqual(forwardClientIds[0], InlineMentionHelper.forwardClientId(for: "m-10"))
         XCTAssertFalse(state.inlineMentionNeedsResumeIds.contains("m-10"))
         XCTAssertTrue(state.visibleInlineMentions.first(where: { $0.id == "m-10" })?.isForwarded == true)
 
-        // 4. POST /api/sessions/:id/mentions/:mentionId/dismiss (failure rollback, then success)
+        // 4. POST /api/sessions/:id/mentions/:mentionId/dismiss (failure rollback + reconciliation, then success)
+        var reconcileGetCount = 0
         server.setHandler { method, path, _ in
             if method == "POST" && path == "/api/sessions/sess-1/mentions/m-11/dismiss" {
                 return (500, Data("{\"error\":\"Database busy\"}".utf8))
+            }
+            if method == "GET" && path == "/api/sessions/sess-1/mentions?includeDismissed=0" {
+                reconcileGetCount += 1
+                return (200, Data("""
+                {"mentions":[{"id":"m-11","parentSessionId":"sess-1","childSessionId":"c-11","handle":"@Gemini","backend":"antigravity","prompt":"check both","rawInput":"@Codex @Gemini check both","status":"completed","replyText":"Still on server","createdAt":3000,"updatedAt":3001}]}
+                """.utf8))
             }
             return (200, Data("{}".utf8))
         }
         controller.handle(action: .inlineMentionAction(.dismiss(mentionId: "m-11")))
         XCTAssertFalse(state.visibleInlineMentions.contains(where: { $0.id == "m-11" }), "Optimistic dismiss hides card immediately")
-        try await Task.sleep(nanoseconds: 180_000_000)
+        try await Task.sleep(nanoseconds: 220_000_000)
         XCTAssertTrue(state.visibleInlineMentions.contains(where: { $0.id == "m-11" }), "Failed dismiss must rollback optimistic removal")
         XCTAssertEqual(state.inlineMentionErrorsById["m-11"], "Database busy")
+        XCTAssertGreaterThanOrEqual(reconcileGetCount, 1, "Failed dismiss must trigger reconciliation GET")
 
         server.setHandler { method, path, _ in
             if method == "POST" && path == "/api/sessions/sess-1/mentions/m-11/dismiss" {
@@ -483,6 +519,32 @@ final class InlineMentionsTests: XCTestCase {
         client.handleListEvent(name: "mentions_updated", payload: "{\"type\":\"mentions_updated\",\"sessionId\":\"sess-1\",\"mentionId\":\"m-sse\"}")
         try await Task.sleep(nanoseconds: 240_000_000)
         XCTAssertTrue(state.visibleInlineMentions.contains(where: { $0.id == "m-sse" }))
+
+        // 5b. P2 #11: SSE burst arriving mid-GET must NOT cancel the in-flight GET and must trigger a trailing refresh
+        var sseBurstGetCount = 0
+        server.setHandler { method, path, _ in
+            if method == "GET" && path == "/api/sessions/sess-1/mentions?includeDismissed=0" {
+                sseBurstGetCount += 1
+                if sseBurstGetCount == 1 {
+                    usleep(180_000)
+                    return (200, Data("""
+                    {"mentions":[{"id":"m-sse-1","parentSessionId":"sess-1","childSessionId":"c-s1","handle":"@Codex","backend":"codex","prompt":"burst","rawInput":"@Codex burst","status":"running","createdAt":7000,"updatedAt":7000}]}
+                    """.utf8))
+                }
+                return (200, Data("""
+                {"mentions":[{"id":"m-sse-1","parentSessionId":"sess-1","childSessionId":"c-s1","handle":"@Codex","backend":"codex","prompt":"burst","rawInput":"@Codex burst","status":"completed","replyText":"Trailing refresh landed.","createdAt":7000,"updatedAt":7100}]}
+                """.utf8))
+            }
+            return (200, Data("{\"mentions\":[]}".utf8))
+        }
+        client.handleListEvent(name: "mentions_updated", payload: "{\"type\":\"mentions_updated\",\"sessionId\":\"sess-1\"}")
+        // Wait for debounce (90ms) to launch first GET, then fire burst while first GET is mid-flight
+        try await Task.sleep(nanoseconds: 140_000_000)
+        client.handleListEvent(name: "mentions_updated", payload: "{\"type\":\"mentions_updated\",\"sessionId\":\"sess-1\"}")
+        client.handleListEvent(name: "mentions_updated", payload: "{\"type\":\"mentions_updated\",\"sessionId\":\"sess-1\"}")
+        try await Task.sleep(nanoseconds: 350_000_000)
+        XCTAssertEqual(sseBurstGetCount, 2, "Burst during in-flight GET must let GET #1 complete and run 1 trailing refresh")
+        XCTAssertEqual(state.visibleInlineMentions.first(where: { $0.id == "m-sse-1" })?.replyText, "Trailing refresh landed.")
 
         // 6. Silent 404 degradation on older hosts
         server.setHandler { _, _, _ in
@@ -686,8 +748,323 @@ final class InlineMentionsTests: XCTestCase {
                 XCTAssertGreaterThanOrEqual(Self.contrastRatio(mPal.mutedInk, over: bg), 4.5, "\(name) mutedInk over \(bgName)")
                 XCTAssertGreaterThanOrEqual(Self.contrastRatio(mPal.goodInk, over: bg), 4.5, "\(name) goodInk over \(bgName)")
                 XCTAssertGreaterThanOrEqual(Self.contrastRatio(mPal.badInk, over: bg), 4.5, "\(name) badInk over \(bgName)")
+                XCTAssertGreaterThanOrEqual(Self.contrastRatio(mPal.linkInk, over: bg), 4.5, "\(name) linkInk over \(bgName)")
             }
         }
+    }
+
+    // MARK: - 5B. Regression Suite for P0, All 5 P1s, and Key P2s
+
+    func testP0ApprovalCardNeverOverlapsWhisperChipAndBackdropsConsumeClicks() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let selection = NativeTextSelectionController()
+        let virtualizer = ChatVirtualizer()
+        let imageCache = ChatImageTextureCache(device: device)
+        let ctx = RenderContext(atlas: atlas, selection: selection)
+
+        // Scenario 1: Whisper chip + Pending Approval Card simultaneously visible
+        let state = makePopulatedVisualState(lightMode: false, composerMode: .whisperChip)
+        state.pendingRequests = [
+            PendingRequestModel(
+                requestId: "req-allow-1",
+                kind: "permission",
+                toolName: "Bash",
+                description: "Run swift test",
+                revision: "1",
+                inputSummary: "swift test"
+            )
+        ]
+        let scene = SceneBuilder.build(
+            ctx: ctx,
+            state: state,
+            chatVirtualizer: virtualizer,
+            commandPalette: CommandPaletteController(),
+            webProvider: StubWebProvider(),
+            terminalProvider: StubTerminalProvider(),
+            imageCache: imageCache,
+            isRemoteTerminalConnected: false,
+            remoteTerminalStatusLabel: nil,
+            windowW: 1180,
+            windowH: 840,
+            scale: 2.0,
+            useNativeOverlayComposer: false,
+            onRequestSessionImage: nil
+        )
+        let approvalRect = try XCTUnwrap(scene.approvalCardRectPt, "Approval card must render")
+        let whisperRect = try XCTUnwrap(scene.mentionWhisperRectPt, "Whisper chip must render")
+        XCTAssertLessThanOrEqual(approvalRect.maxY, whisperRect.minY + 0.5, "Approval card must sit strictly ABOVE whisper chip with ZERO overlap!")
+        XCTAssertFalse(approvalRect.intersects(whisperRect), "Approval card and whisper chip must never intersect")
+
+        // Clicking left body of whisper chip hits `.consumeBackdrop`, NEVER falling through to any underlying control!
+        let whisperLeftPt = CGPoint(x: whisperRect.minX + 24, y: whisperRect.midY)
+        let whisperTopHit = try XCTUnwrap(scene.topHitRegion(at: whisperLeftPt, enabledOnly: true))
+        XCTAssertEqual(whisperTopHit.action, .inlineMentionAction(.consumeBackdrop))
+
+        // Scenario 2: Autocomplete popup shell outer padding consumes clicks & has dedicated `.popover` AX container
+        let popState = makePopulatedVisualState(lightMode: false, composerMode: .autocompletePopup)
+        let popScene = SceneBuilder.build(
+            ctx: ctx,
+            state: popState,
+            chatVirtualizer: virtualizer,
+            commandPalette: CommandPaletteController(),
+            webProvider: StubWebProvider(),
+            terminalProvider: StubTerminalProvider(),
+            imageCache: imageCache,
+            isRemoteTerminalConnected: false,
+            remoteTerminalStatusLabel: nil,
+            windowW: 1180,
+            windowH: 840,
+            scale: 2.0,
+            useNativeOverlayComposer: false,
+            onRequestSessionImage: nil
+        )
+        let popRect = try XCTUnwrap(popScene.mentionPopupRectPt, "Autocomplete popup must render")
+        let outerPadPt = CGPoint(x: popRect.minX + 2, y: popRect.minY + 2)
+        let padHit = try XCTUnwrap(popScene.topHitRegion(at: outerPadPt, enabledOnly: true))
+        XCTAssertEqual(padHit.action, .inlineMentionAction(.consumeBackdrop), "Popup outer padding must consume clicks")
+        XCTAssertTrue(
+            popScene.accessibilitySnapshot.containers.contains(where: { $0.region == .popover && $0.id == "container:popover:mention-autocomplete" }),
+            "Autocomplete popup must register a dedicated .popover AX container"
+        )
+    }
+
+    func testP1DraftPreservationSessionScoped404ExactSessionFailClosedAndMutationRace() async throws {
+        let server = try LoopbackHTTPStubServer()
+        defer { server.stop() }
+        let baseURL = URL(string: "http://127.0.0.1:\(server.port)")!
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("ss-mentions-p1-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let state = WorkspaceState(hostURL: baseURL, demoMode: false)
+        state.sessions = [
+            Self.makeSession(id: "sess-a", title: "Alpha", backend: "claude", status: "idle"),
+            Self.makeSession(id: "sess-b", title: "Beta", backend: "claude", status: "idle")
+        ]
+        state.activeSessionId = "sess-a"
+        let client = try SuperspaceClient(baseURL: baseURL, stateDir: tmpDir.path, state: state, offlineOnly: false)
+        client._activeSessionId = "sess-a"
+        let controller = WorkspaceController(state: state, client: client)
+
+        // P1 #4: Missing exact session metadata fails closed even though `sessions.first` is eligible!
+        state.activeSessionId = "sess-unloaded-review-child"
+        XCTAssertFalse(state.exactActiveSessionEligibleForMentions, "Missing exact session record must fail closed")
+        state.focusTarget = .composer
+        state.composerEditor.reset(text: "@Codex check")
+        XCTAssertNil(state.activeLeadingMentionParse)
+        XCTAssertFalse(controller.trySubmitComposerAsInlineMention())
+
+        // Restore valid active session `sess-a`
+        state.activeSessionId = "sess-a"
+        client._activeSessionId = "sess-a"
+
+        // P1 #2: 409 busy restores draft automatically when composer still empty on same session
+        server.setHandler { method, path, _ in
+            if method == "POST" && path == "/api/sessions/sess-a/mentions" {
+                return (409, Data("{\"error\":\"Busy turn in progress\"}".utf8))
+            }
+            return (200, Data("{\"mentions\":[]}".utf8))
+        }
+        state.composerEditor.setText("@Codex audit auth.ts", selectEnd: true, recordUndo: false)
+        XCTAssertTrue(controller.trySubmitComposerAsInlineMention())
+        try await Task.sleep(nanoseconds: 180_000_000)
+        XCTAssertEqual(state.composerEditor.text, "@Codex audit auth.ts", "409 busy must restore user draft automatically")
+
+        // P1 #2b: When user switches sessions mid-flight, failure stores session-scoped failed draft (never leaking onto sess-b!) and Retry reuses exact clientId!
+        var seenPostClientIds: [String] = []
+        server.setHandler { method, path, body in
+            if method == "POST" && path == "/api/sessions/sess-a/mentions" {
+                if let cid = body["clientId"] as? String { seenPostClientIds.append(cid) }
+                if seenPostClientIds.count == 1 {
+                    Thread.sleep(forTimeInterval: 0.12)
+                    return (409, Data("{\"error\":\"Busy turn\"}".utf8))
+                }
+                return (200, Data("{\"mentions\":[{\"id\":\"m-retry-ok\",\"parentSessionId\":\"sess-a\",\"childSessionId\":\"c-1\",\"handle\":\"@Codex\",\"backend\":\"codex\",\"prompt\":\"audit auth.ts\",\"rawInput\":\"@Codex audit auth.ts\",\"status\":\"running\",\"createdAt\":1000,\"updatedAt\":1000}]}".utf8))
+            }
+            return (200, Data("{\"mentions\":[]}".utf8))
+        }
+        state.composerEditor.setText("@Codex audit auth.ts", selectEnd: true, recordUndo: false)
+        XCTAssertTrue(controller.trySubmitComposerAsInlineMention())
+        state.activeSessionId = "sess-b"
+        state.composerStatusNote = nil
+        try await Task.sleep(nanoseconds: 250_000_000)
+        XCTAssertNil(state.composerStatusNote, "Error from sess-a must NEVER leak onto sess-b")
+        XCTAssertNotNil(state.failedMentionDraftBySession["sess-a"])
+        state.activeSessionId = "sess-a"
+        controller.handle(action: .inlineMentionAction(.retryFailedDraft))
+        try await Task.sleep(nanoseconds: 180_000_000)
+        XCTAssertEqual(seenPostClientIds.count, 2)
+        XCTAssertEqual(seenPostClientIds[0], seenPostClientIds[1], "Retry of failed draft must reuse identical stable clientId")
+
+        // P1 #3: Session-specific 404 ("Session not found") MUST NOT disable global `inlineMentionsSupported`!
+        server.setHandler { _, _, _ in
+            return (404, Data("{\"error\":\"Session not found\"}".utf8))
+        }
+        _ = await client.fetchInlineMentions(sessionId: "sess-a")
+        try await Task.sleep(nanoseconds: 120_000_000)
+        XCTAssertTrue(state.inlineMentionsSupported, "Session-specific 404 must NEVER disable inline mentions globally")
+
+        // P1 #3b: Stale unknown-route 404 from sess-a arriving AFTER switching to sess-b MUST NOT disable global `inlineMentionsSupported`!
+        server.setHandler { _, path, _ in
+            if path.contains("sess-a") {
+                Thread.sleep(forTimeInterval: 0.14)
+                return (404, Data("{\"error\":\"Not found\"}".utf8))
+            }
+            return (200, Data("{\"mentions\":[]}".utf8))
+        }
+        async let slow404 = client.fetchInlineMentions(sessionId: "sess-a")
+        try await Task.sleep(nanoseconds: 30_000_000)
+        client.sessionSelectionGen &+= 1
+        client._activeSessionId = "sess-b"
+        state.activeSessionId = "sess-b"
+        _ = await slow404
+        try await Task.sleep(nanoseconds: 120_000_000)
+        XCTAssertTrue(state.inlineMentionsSupported, "Stale 404 from previous session selection must NEVER disable mentions")
+
+        // P2 #8: Older GET captured BEFORE a POST mutation MUST NOT overwrite/drop the newly created card!
+        state.activeSessionId = "sess-a"
+        client._activeSessionId = "sess-a"
+        state.inlineMentions = []
+        server.setHandler { method, path, _ in
+            if method == "GET" && path.hasPrefix("/api/sessions/sess-a/mentions") {
+                Thread.sleep(forTimeInterval: 0.16)
+                return (200, Data("{\"mentions\":[]}".utf8))
+            }
+            if method == "POST" && path == "/api/sessions/sess-a/mentions" {
+                return (200, Data("{\"mentions\":[{\"id\":\"m-new-card\",\"parentSessionId\":\"sess-a\",\"childSessionId\":\"c-2\",\"handle\":\"@Gemini\",\"backend\":\"antigravity\",\"prompt\":\"hi\",\"rawInput\":\"@Gemini hi\",\"status\":\"running\",\"createdAt\":9000,\"updatedAt\":9000}]}".utf8))
+            }
+            return (200, Data("{}".utf8))
+        }
+        async let slowEmptyGet = client.fetchInlineMentions(sessionId: "sess-a")
+        try await Task.sleep(nanoseconds: 30_000_000)
+        _ = await client.createInlineMention(sessionId: "sess-a", text: "@Gemini hi", clientId: "cid-race")
+        _ = await slowEmptyGet
+        try await Task.sleep(nanoseconds: 140_000_000)
+        XCTAssertTrue(state.visibleInlineMentions.contains(where: { $0.id == "m-new-card" }), "Older GET must NEVER drop a newly created card!")
+
+        // P2 #10: Dismissing an optimistic placeholder auto-dismisses the server record once POST resolves!
+        var dismissedServerIds: [String] = []
+        server.setHandler { method, path, _ in
+            if method == "POST" && path == "/api/sessions/sess-a/mentions" {
+                Thread.sleep(forTimeInterval: 0.12)
+                return (200, Data("{\"mentions\":[{\"id\":\"m-opt-cancel\",\"parentSessionId\":\"sess-a\",\"childSessionId\":\"c-3\",\"handle\":\"@Codex\",\"backend\":\"codex\",\"prompt\":\"cancel me\",\"rawInput\":\"@Codex cancel me\",\"status\":\"running\",\"createdAt\":9500,\"updatedAt\":9500}]}".utf8))
+            }
+            if method == "POST" && path == "/api/sessions/sess-a/mentions/m-opt-cancel/dismiss" {
+                dismissedServerIds.append("m-opt-cancel")
+                return (200, Data("{\"mention\":{\"id\":\"m-opt-cancel\",\"status\":\"dismissed\",\"dismissedAt\":9600}}".utf8))
+            }
+            return (200, Data("{\"mentions\":[]}".utf8))
+        }
+        state.composerEditor.setText("@Codex cancel me", selectEnd: true, recordUndo: false)
+        XCTAssertTrue(controller.trySubmitComposerAsInlineMention())
+        let optCard = try XCTUnwrap(state.visibleInlineMentions.first(where: { $0.isOptimisticPlaceholder }))
+        controller.handle(action: .inlineMentionAction(.dismiss(mentionId: optCard.id)))
+        try await Task.sleep(nanoseconds: 280_000_000)
+        XCTAssertEqual(dismissedServerIds, ["m-opt-cancel"], "Dismissing optimistic placeholder must auto-dismiss confirmed server mention")
+        XCTAssertFalse(state.visibleInlineMentions.contains(where: { $0.id == "m-opt-cancel" }))
+    }
+
+    func testP2AmbientGatingLandscapeTouchTargetsOverflowIndicatorAndVoiceOverAnnouncement() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let selection = NativeTextSelectionController()
+        let virtualizer = ChatVirtualizer()
+        let imageCache = ChatImageTextureCache(device: device)
+        let ctx = RenderContext(atlas: atlas, selection: selection)
+
+        // P2 #13: Tucked ambient mode MUST NOT report effectively visible or intercept arrow/Tab/Escape keys!
+        let ambState = makePopulatedVisualState(lightMode: false, composerMode: .autocompletePopup)
+        ambState.presentationMode = .osPlane
+        ambState.spaceSummonSpring.snap(to: 0)
+        let ambCtrl = WorkspaceController(state: ambState)
+        XCTAssertFalse(ambState.isMentionPopupEffectivelyVisible, "Tucked ambient mode must suppress mention popup")
+        XCTAssertEqual(ambState.mentionPopupSelectedIndex, 0)
+        let _ = KeyEventRouter.route(event: KeyEvent(keyCode: KeyEventRouter.keyDown), controller: ambCtrl, scene: nil)
+        XCTAssertEqual(ambState.mentionPopupSelectedIndex, 0, "Arrows must NOT step hidden mention popup in ambient mode")
+
+        // P2 #15 & #16: iPhone LANDSCAPE (844x390, isTouchInteraction=true) preserves >= 44pt targets & scrollable popup!
+        let landState = makePopulatedVisualState(lightMode: false, composerMode: .autocompletePopup)
+        landState.isTouchInteraction = true
+        landState.supportsLocalDesktopPreviews = false
+        let landScene = SceneBuilder.build(
+            ctx: ctx,
+            state: landState,
+            chatVirtualizer: virtualizer,
+            commandPalette: CommandPaletteController(),
+            webProvider: StubWebProvider(),
+            terminalProvider: StubTerminalProvider(),
+            imageCache: imageCache,
+            isRemoteTerminalConnected: false,
+            remoteTerminalStatusLabel: nil,
+            windowW: 844,
+            windowH: 390,
+            scale: 2.0,
+            useNativeOverlayComposer: false,
+            onRequestSessionImage: nil
+        )
+        XCTAssertGreaterThan(landState.mentionPopupMaxScrollY, 0.5, "10 candidates on iPhone landscape must be scrollable")
+        let landPopupHits = landScene.hitRegions.filter {
+            if case .inlineMentionAction(.selectAutocomplete) = $0.action { return true }
+            return false
+        }
+        XCTAssertFalse(landPopupHits.isEmpty)
+        for hit in landPopupHits {
+            XCTAssertGreaterThanOrEqual(hit.rectPt.height, 43.9, "iPhone landscape autocomplete rows must stay >= 44pt")
+        }
+
+        // P2 #17: 50-line reply triggers `replyWasTruncated == true` overflow notice
+        let longReply = (1...50).map { "- Line \($0) of detailed security audit output." }.joined(separator: "\n")
+        let longMention = InlineMentionRecordModel(
+            id: "m-long",
+            parentSessionId: "sess-claude-main",
+            childSessionId: "sess-codex-child",
+            handle: "@Codex",
+            backend: "codex",
+            prompt: "full audit",
+            rawInput: "@Codex full audit",
+            status: "completed",
+            replyText: longReply,
+            createdAt: 1000,
+            updatedAt: 2000
+        )
+        let v = ChatVirtualizer()
+        v.update(
+            entries: [],
+            livePartialText: nil,
+            maxWidthPt: 420,
+            atlas: atlas,
+            sessionId: "sess-claude-main",
+            inlineMentions: [longMention]
+        )
+        let resolved = v.resolveVisibleBlocks(viewportHeight: 900, scrollYFromBottom: 0)
+        let cardBlock = try XCTUnwrap(resolved.blocks.first(where: {
+            if case .inlineMention = $0.kind { return true }
+            return false
+        }))
+        if case .inlineMention(let data) = cardBlock.kind {
+            XCTAssertTrue(data.replyWasTruncated, "50-line reply must flag replyWasTruncated so overflow notice renders")
+        } else {
+            XCTFail("Expected inlineMention block")
+        }
+
+        // P2 #18: VoiceOver completion & failure announcements fire on running -> completed/failed transitions
+        var announcements: [String] = []
+        let voState = WorkspaceState(hostURL: Self.testHostURL, demoMode: false)
+        voState.activeSessionId = "sess-1"
+        voState.onVoiceOverAnnouncement = { announcements.append($0) }
+        let runningM = InlineMentionRecordModel(id: "m-vo", parentSessionId: "sess-1", handle: "@Codex", backend: "codex", status: "running", createdAt: 100, updatedAt: 100)
+        voState.upsertInlineMentionIfFresh(runningM)
+        XCTAssertTrue(announcements.isEmpty)
+        let doneM = InlineMentionRecordModel(id: "m-vo", parentSessionId: "sess-1", handle: "@Codex", backend: "codex", status: "completed", replyText: "Done!", createdAt: 100, updatedAt: 200)
+        voState.upsertInlineMentionIfFresh(doneM)
+        XCTAssertEqual(announcements.count, 1)
+        XCTAssertTrue(announcements[0].contains("@Codex"))
     }
 
     func testIPhoneTouchTargetsAt390x844() throws {

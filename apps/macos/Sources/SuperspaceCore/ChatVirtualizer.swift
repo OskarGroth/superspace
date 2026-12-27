@@ -215,37 +215,52 @@ public struct InlineMentionFooterButtonLayout: Equatable, Sendable {
     }
 }
 
+public struct InlineMentionReplyLine: Equatable, Sendable {
+    public let richLine: WrappedRichLine
+    public let fontSizePt: CGFloat
+    public let lineHeightPt: Float
+
+    public init(richLine: WrappedRichLine, fontSizePt: CGFloat, lineHeightPt: Float) {
+        self.richLine = richLine
+        self.fontSizePt = fontSizePt
+        self.lineHeightPt = lineHeightPt
+    }
+}
+
 public struct InlineMentionCardData: Equatable, Sendable {
     public let mention: InlineMentionRecordModel
     public let promptLines: [String]
     public let excerptLine: String?
-    public let replyLines: [WrappedRichLine]
+    public let replyLines: [InlineMentionReplyLine]
+    public let replyWasTruncated: Bool
     public let replyIsError: Bool
     public let actionErrorLines: [String]
     public let footerButtons: [InlineMentionFooterButtonLayout]
     public let footerHeight: Float
-    public let isCompactPhone: Bool
+    public let isTouchLayout: Bool
 
     public init(
         mention: InlineMentionRecordModel,
         promptLines: [String],
         excerptLine: String?,
-        replyLines: [WrappedRichLine],
+        replyLines: [InlineMentionReplyLine],
+        replyWasTruncated: Bool,
         replyIsError: Bool,
         actionErrorLines: [String],
         footerButtons: [InlineMentionFooterButtonLayout],
         footerHeight: Float,
-        isCompactPhone: Bool
+        isTouchLayout: Bool
     ) {
         self.mention = mention
         self.promptLines = promptLines
         self.excerptLine = excerptLine
         self.replyLines = replyLines
+        self.replyWasTruncated = replyWasTruncated
         self.replyIsError = replyIsError
         self.actionErrorLines = actionErrorLines
         self.footerButtons = footerButtons
         self.footerHeight = footerHeight
-        self.isCompactPhone = isCompactPhone
+        self.isTouchLayout = isTouchLayout
     }
 }
 
@@ -1221,7 +1236,7 @@ public final class ChatVirtualizer {
             return out
         case .inlineMention(let card):
             return card.replyLines.enumerated().map {
-                VirtualSelectableLine(blockId: block.id, lineOrdinal: $0.offset, text: $0.element.plainText, trailingJoin: $0.element.trailingJoin)
+                VirtualSelectableLine(blockId: block.id, lineOrdinal: $0.offset, text: $0.element.richLine.plainText, trailingJoin: $0.element.richLine.trailingJoin)
             }
         case .tool, .horizontalRule, .childWorker, .image, .turnFooter, .liveStatus:
             return []
@@ -3144,59 +3159,70 @@ public final class ChatVirtualizer {
             )
         }()
 
-        var replyLines: [WrappedRichLine] = []
+        var replyLines: [InlineMentionReplyLine] = []
+        var replyWasTruncated = false
         var replyIsError = false
+        let maxInlineReplyLines = 40
         if let rawReply = mention.replyText?.trimmingCharacters(in: .whitespacesAndNewlines), !rawReply.isEmpty {
             let parsedBlocks = MarkdownParser.parseRich(rawReply)
             for mdBlk in parsedBlocks {
-                if replyLines.count >= 40 { break }
+                if replyLines.count >= maxInlineReplyLines {
+                    replyWasTruncated = true
+                    break
+                }
                 switch mdBlk {
                 case .heading(_, _, let plainText):
                     let wrapped = Self.wrapRichRuns([InlineRun(text: plainText, kind: .bold)], maxWidthPt: CGFloat(innerW), atlas: atlas, baseSizePt: 13.0, maxLines: 4)
-                    replyLines.append(contentsOf: wrapped)
+                    for w in wrapped { replyLines.append(InlineMentionReplyLine(richLine: w, fontSizePt: 13.0, lineHeightPt: 18.5)) }
                 case .paragraph(let runs, _):
-                    let wrapped = Self.wrapRichRuns(runs, maxWidthPt: CGFloat(innerW), atlas: atlas, baseSizePt: 12.8, maxLines: 20)
-                    replyLines.append(contentsOf: wrapped)
+                    let wrapped = Self.wrapRichRuns(runs, maxWidthPt: CGFloat(innerW), atlas: atlas, baseSizePt: 12.8, maxLines: 44)
+                    for w in wrapped { replyLines.append(InlineMentionReplyLine(richLine: w, fontSizePt: 12.8, lineHeightPt: 18.0)) }
                 case .bullet(let rawMarker, let runs, _):
                     let (_, glyph) = MarkdownParser.bulletIndentAndGlyph(from: rawMarker)
                     var prefixed = [InlineRun(text: "\(glyph) ", kind: .plain)]
                     prefixed.append(contentsOf: runs)
-                    let wrapped = Self.wrapRichRuns(prefixed, maxWidthPt: CGFloat(innerW), atlas: atlas, baseSizePt: 12.8, maxLines: 12)
-                    replyLines.append(contentsOf: wrapped)
+                    let wrapped = Self.wrapRichRuns(prefixed, maxWidthPt: CGFloat(innerW), atlas: atlas, baseSizePt: 12.8, maxLines: 20)
+                    for w in wrapped { replyLines.append(InlineMentionReplyLine(richLine: w, fontSizePt: 12.8, lineHeightPt: 18.0)) }
                 case .taskItem(let checked, _, let runs, _):
                     var prefixed = [InlineRun(text: checked ? "✓ " : "○ ", kind: .plain)]
                     prefixed.append(contentsOf: runs)
-                    let wrapped = Self.wrapRichRuns(prefixed, maxWidthPt: CGFloat(innerW), atlas: atlas, baseSizePt: 12.8, maxLines: 12)
-                    replyLines.append(contentsOf: wrapped)
+                    let wrapped = Self.wrapRichRuns(prefixed, maxWidthPt: CGFloat(innerW), atlas: atlas, baseSizePt: 12.8, maxLines: 20)
+                    for w in wrapped { replyLines.append(InlineMentionReplyLine(richLine: w, fontSizePt: 12.8, lineHeightPt: 18.0)) }
                 case .blockquote(let runs, _):
-                    let wrapped = Self.wrapRichRuns(runs, maxWidthPt: CGFloat(innerW), atlas: atlas, baseSizePt: 12.5, maxLines: 12)
-                    replyLines.append(contentsOf: wrapped)
+                    let wrapped = Self.wrapRichRuns(runs, maxWidthPt: CGFloat(innerW), atlas: atlas, baseSizePt: 12.5, maxLines: 16)
+                    for w in wrapped { replyLines.append(InlineMentionReplyLine(richLine: w, fontSizePt: 12.5, lineHeightPt: 17.5)) }
                 case .codeBlock(_, let codeLines):
+                    if codeLines.count > 12 { replyWasTruncated = true }
                     for cl in codeLines.prefix(12) {
                         let wrapped = atlas.wrapLines(text: cl, role: .mono, sizePt: 11.4, maxWidthPt: CGFloat(innerW), maxLines: 2, ellipsisOnTruncate: true)
                         for wl in wrapped {
                             let w = Float(atlas.measureWidth(text: wl, role: .mono, sizePt: 11.4))
-                            replyLines.append(WrappedRichLine(
+                            let rl = WrappedRichLine(
                                 plainText: wl,
                                 segments: [StyledSegment(text: wl, role: .mono, kind: .code, xOffsetPt: 0, widthPt: w)]
-                            ))
+                            )
+                            replyLines.append(InlineMentionReplyLine(richLine: rl, fontSizePt: 11.4, lineHeightPt: 16.5))
                         }
                     }
                 case .table(let headers, _, let rows):
+                    if rows.count > 6 { replyWasTruncated = true }
                     let hdr = headers.map { MarkdownParser.plainText(from: $0) }.joined(separator: " · ")
                     if !hdr.isEmpty {
-                        replyLines.append(contentsOf: Self.wrapRichRuns([InlineRun(text: hdr, kind: .bold)], maxWidthPt: CGFloat(innerW), atlas: atlas, baseSizePt: 12.0, maxLines: 2))
+                        let wrapped = Self.wrapRichRuns([InlineRun(text: hdr, kind: .bold)], maxWidthPt: CGFloat(innerW), atlas: atlas, baseSizePt: 12.0, maxLines: 2)
+                        for w in wrapped { replyLines.append(InlineMentionReplyLine(richLine: w, fontSizePt: 12.0, lineHeightPt: 17.0)) }
                     }
                     for r in rows.prefix(6) {
                         let line = r.map { MarkdownParser.plainText(from: $0) }.joined(separator: " · ")
-                        replyLines.append(contentsOf: Self.wrapRichRuns([InlineRun(text: line, kind: .plain)], maxWidthPt: CGFloat(innerW), atlas: atlas, baseSizePt: 12.0, maxLines: 2))
+                        let wrapped = Self.wrapRichRuns([InlineRun(text: line, kind: .plain)], maxWidthPt: CGFloat(innerW), atlas: atlas, baseSizePt: 12.0, maxLines: 2)
+                        for w in wrapped { replyLines.append(InlineMentionReplyLine(richLine: w, fontSizePt: 12.0, lineHeightPt: 17.0)) }
                     }
                 case .thinking, .horizontalRule:
                     break
                 }
             }
-            if replyLines.count > 40 {
-                replyLines = Array(replyLines.prefix(40))
+            if replyLines.count > maxInlineReplyLines {
+                replyLines = Array(replyLines.prefix(maxInlineReplyLines))
+                replyWasTruncated = true
             }
         } else if mention.isFailed {
             replyIsError = true
@@ -3204,10 +3230,11 @@ public final class ChatVirtualizer {
             let wrapped = atlas.wrapLines(text: errText, role: .regular, sizePt: 12.2, maxWidthPt: CGFloat(innerW), maxLines: 4, ellipsisOnTruncate: true)
             for wl in wrapped {
                 let w = Float(atlas.measureWidth(text: wl, role: .regular, sizePt: 12.2))
-                replyLines.append(WrappedRichLine(
+                let rl = WrappedRichLine(
                     plainText: wl,
                     segments: [StyledSegment(text: wl, role: .regular, kind: .plain, xOffsetPt: 0, widthPt: w)]
-                ))
+                )
+                replyLines.append(InlineMentionReplyLine(richLine: rl, fontSizePt: 12.2, lineHeightPt: 17.0))
             }
         }
 
@@ -3308,7 +3335,10 @@ public final class ChatVirtualizer {
             cardH += 4.0 + 15.0
         }
         if !replyLines.isEmpty {
-            cardH += 8.0 + Float(replyLines.count) * 18.0
+            cardH += 8.0 + replyLines.reduce(Float(0)) { $0 + $1.lineHeightPt }
+            if replyWasTruncated {
+                cardH += 4.0 + 15.0
+            }
         }
         if !actionErrorLines.isEmpty {
             cardH += 6.0 + Float(actionErrorLines.count) * 15.0
@@ -3323,11 +3353,12 @@ public final class ChatVirtualizer {
             promptLines: promptLines,
             excerptLine: excerptLine,
             replyLines: replyLines,
+            replyWasTruncated: replyWasTruncated,
             replyIsError: replyIsError,
             actionErrorLines: actionErrorLines,
             footerButtons: footerButtons,
             footerHeight: footerH,
-            isCompactPhone: isCompactPhone
+            isTouchLayout: isCompactPhone
         )
         let gap: Float = 10.0
         let blk = MeasuredBlock(

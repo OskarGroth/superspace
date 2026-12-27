@@ -2611,8 +2611,8 @@ public enum SkyOverlayView {
     // MARK: - Live `@` Mention Autocomplete Popover & Whisper Indicator Chip
 
     /// Renders the floating Apple Liquid Glass `@` mention autocomplete popover directly above the
-    /// Sky Capsule composer (strictly clamped onscreen; `44pt` tall rows on iPhone, `34pt` on Mac;
-    /// zero shortcut keycaps, zero ALL-CAPS headers, zero colored perimeter outlines).
+    /// Sky Capsule composer (strictly clamped onscreen; `44pt` tall rows on touch/iPhone portrait & landscape,
+    /// `34pt` on Mac; smooth scrolling across all 10 candidates; full-shell click-absorbing hit region).
     @discardableResult
     public static func renderMentionAutocompletePopover(
         ctx: RenderContext,
@@ -2623,12 +2623,14 @@ public enum SkyOverlayView {
         windowH: Float,
         safeTopPt: Float,
         isCompactPhone: Bool,
+        isTouchLayout: Bool = false,
         workspaceAlpha: Float
     ) -> CGRect? {
         guard workspaceAlpha > 0.2,
-              state.isMentionPopupVisible,
+              state.isMentionPopupEffectivelyVisible,
               let match = state.activeMentionAutocomplete,
               !match.candidates.isEmpty else {
+            state.mentionPopupMaxScrollY = 0
             return nil
         }
 
@@ -2637,6 +2639,7 @@ public enum SkyOverlayView {
         let atlas = ctx.atlas
         let scale = ctx.scale
         let light = ctx.light
+        let touchSized = isTouchLayout || isCompactPhone
 
         let prevLayer = ctx.activeLayer
         ctx.activeLayer = .skyTop
@@ -2644,29 +2647,40 @@ public enum SkyOverlayView {
 
         let inset: Float = 12.0
         let padY: Float = 6.0
-        let rowH: Float = isCompactPhone ? 44.0 : 34.0
+        let rowH: Float = touchSized ? 44.0 : 34.0
         let anchorBottomY = Float(capsuleRect.minY) - pendingAttachmentStripH - 8.0
         let minTopY = max(inset, safeTopPt + 8.0)
         let availH = max(rowH + padY * 2, anchorBottomY - minTopY)
         let maxVisibleRows = max(1, min(6, min(match.candidates.count, Int(floor((availH - padY * 2) / rowH)))))
 
         let selectedIdx = max(0, min(match.candidates.count - 1, state.mentionPopupSelectedIndex))
-        let windowStart: Int = {
-            if match.candidates.count <= maxVisibleRows { return 0 }
-            let half = maxVisibleRows / 2
-            return max(0, min(match.candidates.count - maxVisibleRows, selectedIdx - half))
-        }()
-        let visibleSlice = Array(match.candidates[windowStart..<(windowStart + maxVisibleRows)])
+        let totalListH = Float(match.candidates.count) * rowH
+        let viewportListH = Float(maxVisibleRows) * rowH
+        let maxScrollY = max(0.0, totalListH - viewportListH)
+        state.mentionPopupMaxScrollY = maxScrollY
+        let scrollY = max(0.0, min(maxScrollY, state.mentionPopupScrollY))
+        state.mentionPopupScrollY = scrollY
 
         let desiredW: Float = isCompactPhone
             ? min(Float(capsuleRect.width), max(220.0, windowW - inset * 2))
-            : min(336.0, max(260.0, Float(capsuleRect.width)))
+            : min(356.0, max(272.0, Float(capsuleRect.width)))
         let popW = min(desiredW, max(160.0, windowW - inset * 2))
-        let popH = padY * 2 + Float(visibleSlice.count) * rowH
+        let popH = padY * 2 + viewportListH
         let popX = max(inset, min(max(inset, windowW - popW - inset), Float(capsuleRect.minX)))
         let popY = max(minTopY, anchorBottomY - popH)
         let popRect = CGRect(x: CGFloat(popX), y: CGFloat(popY), width: CGFloat(popW), height: CGFloat(popH))
-        let popClip = SIMD4<Float>(popX * scale, popY * scale, popW * scale, popH * scale)
+        let listViewportRect = CGRect(
+            x: CGFloat(popX),
+            y: CGFloat(popY + padY),
+            width: CGFloat(popW),
+            height: CGFloat(viewportListH)
+        )
+        let listClip = SIMD4<Float>(
+            Float(listViewportRect.minX) * scale,
+            Float(listViewportRect.minY) * scale,
+            Float(listViewportRect.width) * scale,
+            Float(listViewportRect.height) * scale
+        )
 
         // Elevated Apple Liquid Glass (`mode == 1`) popover shell with soft ambient lift shadow
         ctx.addShadowRect(
@@ -2684,9 +2698,21 @@ public enum SkyOverlayView {
             glassStrength: 1.0
         )
 
-        for (offset, candidate) in visibleSlice.enumerated() {
-            let absoluteIdx = windowStart + offset
-            let ry = popY + padY + Float(offset) * rowH
+        // Full-shell click-absorbing hit region registered BEFORE candidate rows so tapping outer padding
+        // or edges NEVER passes through to occluded approval/chat controls underneath!
+        ctx.hitRegions.append(HitRegion(
+            rectPt: popRect,
+            action: .inlineMentionAction(.consumeBackdrop),
+            accessibilityLabel: "Mention autocomplete menu",
+            region: .popover
+        ))
+
+        for (absoluteIdx, candidate) in match.candidates.enumerated() {
+            let ry = popY + padY + Float(absoluteIdx) * rowH - scrollY
+            let rowBottom = ry + rowH
+            if rowBottom < popY + padY - 2.0 || ry > popY + padY + viewportListH + 2.0 {
+                continue
+            }
             let rowRect = CGRect(
                 x: CGFloat(popX + 6),
                 y: CGFloat(ry),
@@ -2694,14 +2720,14 @@ public enum SkyOverlayView {
                 height: CGFloat(rowH)
             )
             let isSelected = (absoluteIdx == selectedIdx)
-            let isHovered = state.hoverPointPt.map { rowRect.contains($0) } ?? false
+            let isHovered = state.hoverPointPt.map { rowRect.contains($0) && listViewportRect.contains($0) } ?? false
             if isSelected || isHovered {
                 ctx.addSolidRect(
                     x: Float(rowRect.minX), y: Float(rowRect.minY) + 1.5,
                     w: Float(rowRect.width), h: rowH - 3.0,
                     radius: 9.0, fill: mPal.popoverRowHoverFill,
                     border: .zero, borderWidth: 0,
-                    opacity: workspaceAlpha, clipPx: popClip
+                    opacity: workspaceAlpha, clipPx: listClip
                 )
             }
 
@@ -2712,14 +2738,19 @@ public enum SkyOverlayView {
                 x: popX + 16, y: ry + (rowH - dotSz) * 0.5,
                 w: dotSz, h: dotSz, radius: dotSz * 0.5,
                 fill: dotCol, border: .zero, borderWidth: 0,
-                opacity: workspaceAlpha * 0.95, clipPx: popClip
+                opacity: workspaceAlpha * 0.95, clipPx: listClip
             )
 
-            let handleFontPt: CGFloat = isCompactPhone ? 13.0 : 12.4
-            let subFontPt: CGFloat = isCompactPhone ? 11.8 : 11.2
-            let subW = Float(atlas.measureWidth(text: candidate.subtitle, role: .regular, sizePt: subFontPt))
+            let handleFontPt: CGFloat = touchSized ? 13.0 : 12.4
+            let subFontPt: CGFloat = touchSized ? 11.4 : 11.0
             let handleX = popX + 28
             let rightPad: Float = 16
+            let rawHandleW = Float(atlas.measureWidth(text: candidate.handle, role: .semibold, sizePt: handleFontPt))
+            let maxSubW = max(0.0, popW - (handleX - popX) - rawHandleW - rightPad - 14.0)
+            let fittedSub: String = maxSubW > 42.0
+                ? atlas.truncateSingleLine(text: candidate.subtitle, role: .regular, sizePt: subFontPt, maxWidthPt: CGFloat(maxSubW))
+                : ""
+            let subW = fittedSub.isEmpty ? 0.0 : Float(atlas.measureWidth(text: fittedSub, role: .regular, sizePt: subFontPt))
             let handleMaxW = max(56.0, popW - (handleX - popX) - subW - rightPad - 12.0)
 
             let fittedHandle = atlas.truncateSingleLine(
@@ -2732,34 +2763,38 @@ public enum SkyOverlayView {
                 fittedHandle,
                 x: handleX, y: ry + (rowH - Float(handleFontPt) - 2.6) * 0.5,
                 role: .semibold, sizePt: handleFontPt,
-                color: mPal.primaryInk, opacity: workspaceAlpha, clipPx: popClip
+                color: mPal.primaryInk, opacity: workspaceAlpha, clipPx: listClip
             )
 
-            if popX + popW - rightPad - subW > handleX + 54 {
+            if !fittedSub.isEmpty {
                 ctx.drawLine(
-                    candidate.subtitle,
+                    fittedSub,
                     x: popX + popW - rightPad - subW,
                     y: ry + (rowH - Float(subFontPt) - 2.4) * 0.5,
                     role: .regular, sizePt: subFontPt,
-                    color: mPal.mutedInk, opacity: workspaceAlpha, clipPx: popClip
+                    color: mPal.mutedInk, opacity: workspaceAlpha, clipPx: listClip
                 )
             }
 
-            ctx.hitRegions.append(HitRegion(
-                rectPt: rowRect,
-                action: .inlineMentionAction(.selectAutocomplete(handle: candidate.handle)),
-                accessibilityLabel: "Mention \(candidate.handle) — \(candidate.subtitle)",
-                region: .popover,
-                semantics: .menuItem(checked: isSelected)
-            ))
+            let clippedRow = rowRect.intersection(listViewportRect)
+            let minHitH: CGFloat = touchSized ? 43.9 : 16.0
+            if !clippedRow.isNull && clippedRow.height >= minHitH && clippedRow.width >= 44.0 {
+                ctx.hitRegions.append(HitRegion(
+                    rectPt: clippedRow,
+                    action: .inlineMentionAction(.selectAutocomplete(handle: candidate.handle)),
+                    accessibilityLabel: "Mention \(candidate.handle), \(candidate.subtitle)",
+                    region: .popover,
+                    semantics: .menuItem(checked: isSelected)
+                ))
+            }
         }
 
         return popRect
     }
 
-    /// Renders the whisper-quiet 1-line inline mention indicator strip directly above the composer
-    /// whenever the composer holds a valid leading `@Handle <question>`, with a quiet bypass toggle
-    /// (`Send to <Backend> instead ×`) so the user can send literal text at any time.
+    /// Renders the whisper-quiet 1-line inline mention indicator strip (OR session-scoped failed-draft recovery strip)
+    /// directly above the composer, with a full-footprint click-absorbing hit region so occluded controls underneath
+    /// can NEVER receive click-throughs!
     @discardableResult
     public static func renderMentionWhisperChip(
         ctx: RenderContext,
@@ -2768,34 +2803,38 @@ public enum SkyOverlayView {
         pendingAttachmentStripH: Float,
         windowW: Float,
         isCompactPhone: Bool,
+        isTouchLayout: Bool = false,
         workspaceAlpha: Float
     ) -> CGRect? {
         guard workspaceAlpha > 0.2,
-              !state.isMentionPopupVisible,
+              !state.isMentionPopupEffectivelyVisible,
               state.pendingAttachments.isEmpty,
               !state.showOrbQuickMenu,
               !state.newSessionSheet.isOpen,
               !state.pairHostSheet.isOpen,
-              !state.goalLauncherSheet.isOpen,
-              let parsed = state.activeLeadingMentionParse else {
+              !state.goalLauncherSheet.isOpen else {
             return nil
         }
+
+        let parsed = state.activeLeadingMentionParse
+        let failedDraft = (parsed == nil) ? state.activeFailedMentionDraft : nil
+        guard parsed != nil || failedDraft != nil else { return nil }
 
         let mPal = InlineMentionVisualPalette.resolve(light: ctx.light)
         let atlas = ctx.atlas
         let scale = ctx.scale
         let light = ctx.light
+        let touchSized = isTouchLayout || isCompactPhone
 
         let prevLayer = ctx.activeLayer
         ctx.activeLayer = .skyTop
         defer { ctx.activeLayer = prevLayer }
 
-        let parentBackend = InlineMentionHelper.backendDisplayName(state.activeSession?.backend)
-        let hitH: Float = isCompactPhone ? 44.0 : 28.0
-        let visualH: Float = isCompactPhone ? 34.0 : 28.0
+        let hitH: Float = touchSized ? 44.0 : 28.0
+        let visualH: Float = touchSized ? 36.0 : 28.0
         let stripW = min(Float(capsuleRect.width), max(200.0, windowW - 24.0))
         let stripX = max(12.0, min(max(12.0, windowW - stripW - 12.0), Float(capsuleRect.minX)))
-        let stripHitY = Float(capsuleRect.minY) - pendingAttachmentStripH - hitH - (isCompactPhone ? 4.0 : 8.0)
+        let stripHitY = Float(capsuleRect.minY) - pendingAttachmentStripH - hitH - (touchSized ? 4.0 : 8.0)
         let stripVisualY = stripHitY + (hitH - visualH) * 0.5
         let stripRect = CGRect(x: CGFloat(stripX), y: CGFloat(stripHitY), width: CGFloat(stripW), height: CGFloat(hitH))
         let stripClip = SIMD4<Float>(stripX * scale, stripVisualY * scale, stripW * scale, visualH * scale)
@@ -2807,11 +2846,59 @@ public enum SkyOverlayView {
             opacity: workspaceAlpha, clipPx: stripClip
         )
 
-        let fontPt: CGFloat = isCompactPhone ? 11.4 : 11.2
+        // P0: Full-footprint click-absorbing hit region registered BEFORE strip buttons so clicks on
+        // the strip body can NEVER fall through to an approval Allow button or chat control underneath!
+        ctx.hitRegions.append(HitRegion(
+            rectPt: stripRect,
+            action: .inlineMentionAction(.consumeBackdrop),
+            accessibilityLabel: failedDraft != nil ? "Failed mention recovery bar" : "Inline mention indicator",
+            region: .composer
+        ))
+
+        let fontPt: CGFloat = touchSized ? 11.4 : 11.2
+
+        if let failed = failedDraft {
+            // Session-scoped failed-draft recovery strip (`Retry`, `Restore`, `×`) preserving stable clientId!
+            var rightX = stripX + stripW - 4.0
+            let dismissW: Float = touchSized ? 44.0 : 24.0
+            let dismissRect = CGRect(x: CGFloat(rightX - dismissW), y: CGFloat(stripHitY), width: CGFloat(dismissW), height: CGFloat(hitH))
+            let xw = Float(atlas.measureWidth(text: "×", role: .medium, sizePt: 13.0))
+            ctx.drawLine("×", x: Float(dismissRect.minX) + (dismissW - xw) * 0.5, y: stripVisualY + (visualH - 15.0) * 0.5, role: .medium, sizePt: 13.0, color: mPal.mutedInk, opacity: workspaceAlpha, clipPx: stripClip)
+            ctx.hitRegions.append(HitRegion(rectPt: dismissRect, action: .inlineMentionAction(.dismissFailedDraft), accessibilityLabel: "Dismiss failed mention notice", region: .composer))
+            rightX -= (dismissW + 2.0)
+
+            let restoreLbl = "Restore"
+            let restoreW = max(touchSized ? 44.0 : 52.0, Float(atlas.measureWidth(text: restoreLbl, role: .medium, sizePt: fontPt)) + 14.0)
+            let restoreRect = CGRect(x: CGFloat(rightX - restoreW), y: CGFloat(stripHitY), width: CGFloat(restoreW), height: CGFloat(hitH))
+            let rlw = Float(atlas.measureWidth(text: restoreLbl, role: .medium, sizePt: fontPt))
+            ctx.drawLine(restoreLbl, x: Float(restoreRect.minX) + (restoreW - rlw) * 0.5, y: stripVisualY + (visualH - Float(fontPt) - 2.4) * 0.5, role: .medium, sizePt: fontPt, color: mPal.secondaryInk, opacity: workspaceAlpha, clipPx: stripClip)
+            ctx.hitRegions.append(HitRegion(rectPt: restoreRect, action: .inlineMentionAction(.restoreFailedDraft), accessibilityLabel: "Restore failed mention draft", region: .composer))
+            rightX -= (restoreW + 4.0)
+
+            let retryLbl = "Retry"
+            let retryW = max(touchSized ? 44.0 : 48.0, Float(atlas.measureWidth(text: retryLbl, role: .semibold, sizePt: fontPt)) + 14.0)
+            let retryRect = CGRect(x: CGFloat(rightX - retryW), y: CGFloat(stripHitY), width: CGFloat(retryW), height: CGFloat(hitH))
+            let rtw = Float(atlas.measureWidth(text: retryLbl, role: .semibold, sizePt: fontPt))
+            ctx.drawLine(retryLbl, x: Float(retryRect.minX) + (retryW - rtw) * 0.5, y: stripVisualY + (visualH - Float(fontPt) - 2.4) * 0.5, role: .semibold, sizePt: fontPt, color: mPal.primaryInk, opacity: workspaceAlpha, clipPx: stripClip)
+            ctx.hitRegions.append(HitRegion(rectPt: retryRect, action: .inlineMentionAction(.retryFailedDraft), accessibilityLabel: "Retry failed mention", region: .composer))
+            rightX -= (retryW + 6.0)
+
+            let errMaxW = max(40.0, rightX - (stripX + 12.0))
+            let fittedErr = atlas.truncateSingleLine(text: failed.errorMessage, role: .medium, sizePt: fontPt, maxWidthPt: CGFloat(errMaxW))
+            ctx.drawLine(fittedErr, x: stripX + 12.0, y: stripVisualY + (visualH - Float(fontPt) - 2.4) * 0.5, role: .medium, sizePt: fontPt, color: mPal.badInk, opacity: workspaceAlpha, clipPx: stripClip)
+            return stripRect
+        }
+
+        guard let parsed else { return nil }
+
+        let parentBackend = InlineMentionHelper.backendDisplayName(state.exactActiveSession?.backend)
         let handlesLabel = parsed.targetHandlesLabel
         let bypassLabel: String
         let statusLabel: String
-        if state.mentionBypassActive {
+        if !state.inlineMentionsSupported && !state.mentionBypassActive {
+            statusLabel = isCompactPhone ? "@mentions unavailable" : "Inline @mentions unavailable on this host"
+            bypassLabel = isCompactPhone ? "To \(parentBackend) ×" : "Send to \(parentBackend) instead ×"
+        } else if state.mentionBypassActive {
             statusLabel = "Sending literally to \(parentBackend)"
             bypassLabel = isCompactPhone ? "Use \(handlesLabel)" : "Use \(handlesLabel) inline"
         } else {
@@ -2824,7 +2911,7 @@ public enum SkyOverlayView {
         }
 
         let bypassTextW = Float(atlas.measureWidth(text: bypassLabel, role: .medium, sizePt: fontPt))
-        let bypassBtnW = max(isCompactPhone ? 44.0 : 48.0, min(stripW * 0.52, bypassTextW + 18.0))
+        let bypassBtnW = max(touchSized ? 44.0 : 48.0, min(stripW * 0.52, bypassTextW + 18.0))
         let bypassX = stripX + stripW - bypassBtnW - 4.0
         let bypassHitRect = CGRect(
             x: CGFloat(bypassX),
@@ -2865,7 +2952,7 @@ public enum SkyOverlayView {
 
         // Left dot + status label
         var leftX = stripX + 12.0
-        if !state.mentionBypassActive, let firstBackend = parsed.targets.first?.backend {
+        if !state.mentionBypassActive, state.inlineMentionsSupported, let firstBackend = parsed.targets.first?.backend {
             let dotCol = InlineMentionVisualPalette.accentHairlineColor(for: firstBackend, status: "completed", light: light)
             let dotSz: Float = 5.0
             ctx.addSolidRect(
@@ -2887,7 +2974,7 @@ public enum SkyOverlayView {
             fittedStatus,
             x: leftX, y: stripVisualY + (visualH - Float(fontPt) - 2.4) * 0.5,
             role: .medium, sizePt: fontPt,
-            color: state.mentionBypassActive ? mPal.mutedInk : mPal.primaryInk,
+            color: (state.mentionBypassActive || !state.inlineMentionsSupported) ? mPal.mutedInk : mPal.primaryInk,
             opacity: workspaceAlpha, clipPx: stripClip
         )
 
