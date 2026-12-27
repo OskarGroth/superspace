@@ -1417,10 +1417,15 @@ describe('Pass-2 Blind Audit Regressions (All 7 P1s & P2-2..P2-6)', () => {
     const fake = createFakeDriver();
     fake.addSession('parent-1', { backend: 'claude', phase: 'idle' });
     let clock = 1_700_520_000_000;
+    let childEntries: Entry[] = [];
     const coordinator = new MentionCoordinator({
       driver: fake.driver,
       db,
-      loadSource: async () => ({ title: 'P', entries: [], isArchived: () => false }),
+      loadSource: async (sid) => ({
+        title: sid,
+        entries: sid === 'parent-1' ? [] : childEntries,
+        isArchived: () => false,
+      }),
       modelsForBackend: () => [{ value: 'default', label: 'Default' }],
       now: () => clock,
     });
@@ -1439,7 +1444,15 @@ describe('Pass-2 Blind Audit Regressions (All 7 P1s & P2-2..P2-6)', () => {
       coordinator.createMentions('parent-1', { text: '@Codex turn 2 uncertain', clientId: 'uncertain-cid-1' }),
     ).rejects.toMatchObject({ status: 502 });
 
-    // Original turn 2 completes on child AND driver confirms delivery (`read`) BEFORE the client retries with the same `clientId`.
+    // Original turn 2 completes on child AND driver confirms delivery (`read`) + matching transcript entry BEFORE retry.
+    const reqRow = db.sql
+      .prepare('SELECT targets_json FROM inline_mention_requests WHERE client_id = ?')
+      .get('uncertain-cid-1') as { targets_json: string };
+    const boundary = (JSON.parse(reqRow.targets_json) as Array<{ uncertainBoundary?: string }>)[0]!.uncertainBoundary!;
+    childEntries = [
+      { id: 'c-u2', kind: 'user', text: `<<<${boundary}>>>\nturn 2 uncertain`, images: 0 },
+      { id: 'c-a2', kind: 'assistant', text: 'Original turn 2 reply' },
+    ];
     clock += 500;
     child.sent.push({ text: 'delivered-before-disconnect', clientId: 'mnt:parent-1:uncertain-cid-1:codex' });
     child.live.phase = 'idle';
@@ -1698,12 +1711,13 @@ describe('Pass-3 Surgical Edge-Case Regressions (P1-2, P1-3, P1-4, P1-5, P2-6)',
     const entries: Entry[] = [
       { id: 'e1', kind: 'user', text: 'Parent turn 1', images: 0, ts: '2026-01-01T10:00:00.000Z' },
     ];
+    let childEntries: Entry[] = [];
     const coordinator = new MentionCoordinator({
       driver: fake.driver,
       db,
       loadSource: async (sid) => ({
         title: sid,
-        entries: sid === 'parent-1' ? entries : [],
+        entries: sid === 'parent-1' ? entries : childEntries,
         isArchived: () => false,
       }),
       modelsForBackend: () => [{ value: 'default', label: 'Default' }],
@@ -1728,7 +1742,15 @@ describe('Pass-3 Surgical Edge-Case Regressions (P1-2, P1-3, P1-4, P1-5, P2-6)',
 
     // Now parent gets e3 AFTER attempt 1 failed, BEFORE retry!
     entries.push({ id: 'e3', kind: 'user', text: 'Parent turn 3 added during retry window', images: 0, ts: '2026-01-01T10:02:00.000Z' });
-    // Delivery of attempt 1 IS confirmed (`read`) and completes!
+    // Delivery of attempt 1 IS confirmed (`read`) and verified in the child transcript!
+    const cursorReqRow = db.sql
+      .prepare('SELECT targets_json FROM inline_mention_requests WHERE client_id = ?')
+      .get('p13-cursor-cid') as { targets_json: string };
+    const cursorBoundary = (JSON.parse(cursorReqRow.targets_json) as Array<{ uncertainBoundary?: string }>)[0]!.uncertainBoundary!;
+    childEntries = [
+      { id: 'c-u2', kind: 'user', text: `<<<${cursorBoundary}>>>\nturn 2`, images: 0 },
+      { id: 'c-a2', kind: 'assistant', text: 'T2 recovered' },
+    ];
     clock += 500;
     child.sent.push({ text: 'attempt-1-prompt', clientId: 'mnt:parent-1:p13-cursor-cid:codex' });
     child.live.phase = 'idle';
@@ -2001,6 +2023,53 @@ describe('Pass-4 Final Surgical Regressions (P1-2 onWritten, P1-3 transcript mat
     });
     expect(recovered.mentions[0]!.status).toBe('completed');
     expect(recovered.mentions[0]!.replyText).toBe('REAL MENTION REPLY FOR MEMORY LEAK');
+  });
+
+  it('P1-3b: uncertain delivery recovery when child is idle and transcript is empty/unavailable fails instead of adopting an unrelated lastTurn', async () => {
+    const db = createTestDb();
+    const fake = createFakeDriver();
+    fake.addSession('parent-1', { backend: 'claude', phase: 'idle' });
+    let clock = 1_700_715_000_000;
+
+    const coordinator = new MentionCoordinator({
+      driver: fake.driver,
+      db,
+      loadSource: async (sid) => {
+        if (sid === 'parent-1') return { title: sid, entries: [], isArchived: () => false };
+        // Child transcript is empty / unavailable on disk!
+        return { title: sid, entries: [], isArchived: () => false };
+      },
+      modelsForBackend: () => [{ value: 'default', label: 'Default' }],
+      now: () => clock,
+    });
+    openCoords.push(coordinator);
+
+    const { mentions: [m1] } = await coordinator.createMentions('parent-1', { text: '@Codex turn 1' });
+    const child = fake.sessions.get(m1!.childSessionId)!;
+    clock += 500;
+    child.live.phase = 'idle';
+    child.lastTurn = { at: clock, reply: 'Turn 1 answer' };
+    coordinator.onChildTurnEnded(m1!.childSessionId, { phase: 'idle', lastTurnAt: clock, reply: 'Turn 1 answer' });
+
+    // Uncertain failure on turn 2.
+    child.sendFailWith = new DriveError(502, 'Disconnect after write', { beforeWrite: false });
+    await expect(
+      coordinator.createMentions('parent-1', { text: '@Codex inspect race', clientId: 'p13-empty-transcript-cid' }),
+    ).rejects.toMatchObject({ status: 502 });
+
+    // Delivery is `'read'` and child is ALREADY idle with an unrelated `lastTurn`, while transcript is empty!
+    child.sent.push({ text: 'attempt-1', clientId: 'mnt:parent-1:p13-empty-transcript-cid:codex' });
+    clock += 1_000;
+    child.live.phase = 'idle';
+    child.lastTurn = { at: clock, reply: 'UNVERIFIED UNRELATED REPLY' };
+
+    const recovered = await coordinator.createMentions('parent-1', {
+      text: '@Codex inspect race',
+      clientId: 'p13-empty-transcript-cid',
+    });
+    expect(recovered.mentions[0]!.status).toBe('failed');
+    expect(recovered.mentions[0]!.replyText).toBeUndefined();
+    expect(recovered.mentions[0]!.error).toBe('Could not verify reply attribution after uncertain delivery');
   });
 
   it('P1-4: startedBy(deliveryCid) with unknown delivery AND a pre-existing unrelated turn ALWAYS re-dispatches with :r1 and does not steal the unrelated reply', async () => {
