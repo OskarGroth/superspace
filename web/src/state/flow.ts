@@ -25,7 +25,7 @@ import { Store } from './store.ts';
 
 export const DEFAULT_FLOW_SNOOZE_MS = 15 * 60 * 1000;
 
-export type FlowDisplayMode = 'focus' | 'work';
+export type FlowDisplayMode = 'focus' | 'work' | 'routines';
 
 export interface FlowWithdrawnBanner {
   id: string;

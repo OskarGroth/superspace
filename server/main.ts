@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { BACKENDS, EFFORTS, MISSION_TASK_STATUSES, PERMISSION_MODES, permissionModeRank, PRIMARY_PERMISSION_MODES, sanitizeModelId, WIDGET_SCOPES, WORK_KINDS, WORK_STATUSES, type Answer, type BackendId, type BackendOption, type ConversationEvent, type CouncilLaunchResult, type CouncilMemberResult, type CreateGoalRequest, type Entry, type GoalVerifyChoice, type LiveState, type MissionTaskStatus, type ModelOption, type Page, type PendingRequest, type PermissionMode, type PrimaryPermissionMode, type ProviderQuota, type SessionSettings, type SessionSummary, type StartOptions, type TerminalStreamEvent, type UpdateGoalRequest, type WidgetScope, type WorkItem, type WorkKind, type WorkStatus } from '../shared/types.ts';
 import { GoalEngine, runHostGoalCheckCommand } from './goals.ts';
+import { dispatchRoutinesHttp, RoutineScheduler } from './routines.ts';
 import { isHeldDecisionScope, parseApprovalPayload, parseSandboxRequestId, SandboxHost } from './sandboxHost.ts';
 import { deriveFlow, FlowSnoozeStore } from './flow.ts';
 import { normalizeProfile } from '../shared/profiles.ts';
@@ -442,6 +443,17 @@ function scheduleMissionBroadcast(spaceId?: string): void {
   missionBroadcastTimer.unref();
 }
 
+let routinesBroadcastTimer: NodeJS.Timeout | undefined;
+function scheduleRoutinesBroadcast(): void {
+  if (routinesBroadcastTimer) return;
+  routinesBroadcastTimer = setTimeout(() => {
+    routinesBroadcastTimer = undefined;
+    const raw = JSON.stringify({ type: 'routines_updated', at: Date.now() });
+    for (const res of listClients) send(res, 'routines_updated', raw);
+  }, 50);
+  routinesBroadcastTimer.unref();
+}
+
 // Host-owned Multi-Agent Orchestration log & Constellation projection.
 let orchestrationBroadcastTimer: NodeJS.Timeout | undefined;
 const pendingOrchestrationRoots = new Set<string>();
@@ -680,6 +692,32 @@ const messaging = new Messaging(driver, {
   workspaces,
   onWorkspaceChange: (spaceId) => scheduleWorkspaceBroadcast(spaceId),
   handleGoalTool: (caller, args) => goals.handleGoalTool(caller, args),
+  draftRoutine: async (caller, args) => {
+    try {
+      const callerMeta = driver.meta(caller);
+      const drafted = await routines.draftRoutine(caller, args, {
+        defaultCwd: callerMeta?.cwd,
+        defaultBackend: callerMeta?.backend,
+        defaultProfile: callerMeta?.profile,
+      });
+      return {
+        text: JSON.stringify(
+          {
+            id: drafted.id,
+            title: drafted.title,
+            schedule: drafted.scheduleSpec.label,
+            enabled: false,
+            draftedBy: drafted.draftedBy,
+            note: 'Draft saved (disabled). The user must review and enable it in Tasks → Routines before it can run automatically.',
+          },
+          null,
+          2,
+        ),
+      };
+    } catch (err) {
+      return { text: err instanceof Error ? err.message : String(err), error: true };
+    }
+  },
   listClientApps: (caller, opts) => clientDevices.formatListForAgent(caller, opts?.query),
   presentClientApp: (caller, args) =>
     clientDevices.dispatchPresentApp({
@@ -2057,6 +2095,154 @@ const goals = new GoalEngine({
   onChange: (sessionId) => scheduleGoalBroadcast(sessionId),
   onGoalTransition: (goal) => {
     void goalPush.notify(goal).catch(() => {});
+    void routines.handleGoalTransition(goal).catch(() => {});
+  },
+});
+
+/** Host-owned scheduled Routines engine (15s timer, Quota-Pace Guard, quiet-by-default surfacing). */
+const routines = new RoutineScheduler({
+  db,
+  isAllowedCwd: async (realCwd, ctx) => {
+    const folders = await knownFolders().catch(() => []);
+    const matchesKnown = folders.some((f) => {
+      try {
+        const rf = realpathSync(f);
+        return realCwd === rf || realCwd.startsWith(`${rf}/`);
+      } catch {
+        return realCwd === f;
+      }
+    });
+    if (matchesKnown) return true;
+    if (ctx.callerSessionId) {
+      const callerCwd = driver.meta(ctx.callerSessionId)?.cwd;
+      if (callerCwd && existsSync(callerCwd)) {
+        try {
+          const callerRoot = resolveProjectKey(callerCwd);
+          if (callerRoot && (realCwd === callerRoot || realCwd.startsWith(`${callerRoot}/`))) return true;
+        } catch {
+          // Ignore resolution failure.
+        }
+      }
+      return false;
+    }
+    // For authenticated human actions, also permit existing directories inside the user's home folder.
+    const home = realpathSync(homedir());
+    return realCwd === home || realCwd.startsWith(`${home}/`);
+  },
+  quotaProvider: (backend, profile) => quotaTracker.get(backend, profile),
+  isSessionBusy: (sessionId) => {
+    const live = liveOf(sessionId);
+    if (live && (live.phase === 'working' || live.phase === 'starting')) return true;
+    return Boolean(goals.activeGoalForSession(sessionId));
+  },
+  getGoal: (goalId) => goals.getGoal(goalId),
+  hasSession: (sessionId) => driver.has(sessionId),
+  launchRun: async ({ routine, runId }) => {
+    const actor = `routine:${routine.id}`;
+    const { data: work } = missions.work.createWorkItem({
+      spaceId: routine.spaceId,
+      projectKey: routine.projectKey,
+      cwd: routine.cwd,
+      title: routine.title,
+      description: routine.prompt,
+      creatorSession: actor,
+      actor,
+    });
+
+    const configuredMode = readDefaultPermissionMode();
+    const routinePermMode: PermissionMode = configuredMode === 'super' ? 'auto' : configuredMode;
+    const settings: SessionSettings = {
+      permissionMode: routinePermMode,
+      ...(routine.model ? { model: routine.model } : {}),
+    };
+
+    let sessionId: string;
+    let isFreshSession = false;
+    let worktreePath: string | undefined;
+
+    if (
+      routine.sessionMode === 'rolling_session' &&
+      routine.rollingSessionId &&
+      driver.has(routine.rollingSessionId) &&
+      !archive.has(routine.rollingSessionId)
+    ) {
+      sessionId = routine.rollingSessionId;
+      missions.work.addLink({ workId: work.id, kind: 'thread', target: sessionId, role: 'builder', actor });
+      missions.work.updateWorkItem(work.id, { delegateThread: sessionId, status: 'active', force: true, actor });
+    } else {
+      const wantsWorktree = routine.sessionMode === 'fresh_worktree' && inGitRepo(routine.cwd);
+      const attemptId = `rtn-${runId}`;
+      missions.work.reserveForLaunch(work.id, attemptId);
+      let committed = false;
+      try {
+        sessionId = await driver.start({
+          cwd: routine.cwd,
+          backend: routine.backend,
+          title: routine.title.slice(0, 120),
+          by: actor,
+          settings,
+          worktree: wantsWorktree,
+          profile: routine.profile,
+          clientId: attemptId,
+        });
+        isFreshSession = true;
+        const startedMeta = driver.meta(sessionId);
+        if (startedMeta?.cwd && (startedMeta.worktree || isLinkedGitWorktreeSync(startedMeta.cwd))) {
+          worktreePath = resolveWorktreeRootSync(startedMeta.cwd);
+        }
+        missions.work.commitLaunchReservation(work.id, attemptId, sessionId, {
+          worktreePath,
+          actor,
+        });
+        committed = true;
+      } finally {
+        if (!committed) {
+          missions.work.releaseLaunchReservation(work.id, attemptId);
+          missions.work.rollbackUncommittedWorkShell(work.id);
+        }
+      }
+    }
+
+    const goal = await goals.createGoal(
+      sessionId,
+      routine.spaceId,
+      {
+        objective: routine.prompt,
+        ...(routine.checkCommand ? { checkCommand: routine.checkCommand } : {}),
+        maxTurns: routine.maxTurns,
+        maxWallMs: routine.maxWallMs,
+        workId: work.id,
+        clientId: `rtn-goal-${runId}`,
+      },
+      actor,
+      { allowFreshStarting: isFreshSession },
+    );
+
+    scheduleMissionBroadcast(routine.spaceId);
+    scheduleList(0);
+    return {
+      sessionId,
+      goalId: goal.id,
+      workId: work.id,
+      ...(worktreePath ? { worktreePath } : {}),
+    };
+  },
+  detectChanges: async ({ routine, run, goal }) => {
+    const targetCwd = run.worktreePath ?? driver.meta(goal.sessionId)?.cwd ?? routine.cwd;
+    if (!targetCwd || !existsSync(targetCwd)) return false;
+    const uncommitted = await changesIn(targetCwd).catch(() => ({ git: false, files: [] }));
+    if (uncommitted.git && uncommitted.files.length > 0) return true;
+    const branch = await branchDiffIn(targetCwd).catch(() => ({ git: false, isWorktree: false, ahead: 0 }));
+    if (branch.git && branch.isWorktree && branch.ahead > 0) return true;
+    return false;
+  },
+  archiveWorkItem: (workId, actor) => {
+    missions.work.archiveWorkItem(workId, { actor });
+    scheduleMissionBroadcast();
+    scheduleFlowBroadcast();
+  },
+  onChange: () => {
+    scheduleRoutinesBroadcast();
   },
 });
 
@@ -2959,6 +3145,18 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
       return json(res, { ok: true });
     }
     return notFound(res);
+  }
+  if (parts[1] === 'routines') {
+    const result = await dispatchRoutinesHttp({
+      scheduler: routines,
+      method: 'POST',
+      parts,
+      searchParams: new URLSearchParams(),
+      body: body ?? {},
+      actor: by,
+    });
+    if (!result) return notFound(res);
+    return json(res, result.body, result.status);
   }
   if (parts[1] === 'work') {
     const SAFE_WORK_ID = /^[\w:.-]{1,80}$/;
@@ -4725,6 +4923,28 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       throw err;
     }
   }
+  if (req.method === 'PATCH' && parts[1] === 'routines' && parts.length === 3) {
+    if (!ready) {
+      res.setHeader('Retry-After', '1');
+      return json(res, { error: 'Superspace is starting; try again in a moment' }, 503);
+    }
+    try {
+      const body = await readJson(req);
+      const result = await dispatchRoutinesHttp({
+        scheduler: routines,
+        method: 'PATCH',
+        parts,
+        searchParams: url.searchParams,
+        body: body ?? {},
+        actor: contextOf(req).by,
+      });
+      if (!result) return notFound(res);
+      return json(res, result.body, result.status);
+    } catch (err) {
+      if (err instanceof DriveError) return json(res, { error: err.message }, err.status);
+      throw err;
+    }
+  }
   if (req.method === 'PATCH' && parts[1] === 'desktop' && parts[2] === 'settings' && parts.length === 3) {
     if (!ready) {
       res.setHeader('Retry-After', '1');
@@ -5057,6 +5277,17 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       count: push.subscriptionCount(),
       subscribed: endpoint ? push.hasEndpoint(endpoint) : false,
     });
+  }
+  if (parts[1] === 'routines') {
+    const result = await dispatchRoutinesHttp({
+      scheduler: routines,
+      method: 'GET',
+      parts,
+      searchParams: url.searchParams,
+      actor: 'human',
+    });
+    if (!result) return notFound(res);
+    return json(res, result.body, result.status);
   }
   if (parts[1] === 'work' && parts.length === 2) {
     await refreshList();
@@ -5892,6 +6123,7 @@ attached = new Promise((r) => setTimeout(r, initDelay))
       }, 15 * 60_000);
       workArchiveTimer.unref();
       void backfillWorkProjectKeys(db, (sid) => driver.meta(sid)?.cwd).catch(() => {});
+      routines.start();
     }
   });
 // Until then the list waits (the page says "Loading…"), rather than showing none of them.
@@ -5941,12 +6173,14 @@ if (previewProxy) {
     },
   );
   process.on('exit', () => {
+    routines.stop();
     tts.shutdown();
     terminals.closeAll();
     void previewProxy.close();
   });
 } else {
   process.on('exit', () => {
+    routines.stop();
     tts.shutdown();
     terminals.closeAll();
   });

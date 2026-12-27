@@ -242,6 +242,8 @@ export interface MessagingOptions {
   onWorkspaceChange?: (spaceId?: string) => void;
   /** Optional host handler for the `goal` tool (`status` | `complete` | `blocked` only). */
   handleGoalTool?: (caller: string, args: Record<string, unknown>) => ToolAnswer;
+  /** Optional host handler for the `draft_routine` tool (always disabled draft, zero checkCommand). */
+  draftRoutine?: (caller: string, args: Record<string, unknown>) => Promise<ToolAnswer>;
   /** Optional host handler for listing apps on connected client Mac(s) (`list_client_apps`, read-only). */
   listClientApps?: (caller: string, opts?: { query?: string }) => string;
   /** Optional host handler for presenting a live macOS app window on the user's connected client Mac (`present_client_app`). */
@@ -303,6 +305,7 @@ export class Messaging extends EventEmitter {
   private workspaces?: WorkspaceStore;
   private onWorkspaceChange?: (spaceId?: string) => void;
   private handleGoalTool?: (caller: string, args: Record<string, unknown>) => ToolAnswer;
+  private draftRoutine?: (caller: string, args: Record<string, unknown>) => Promise<ToolAnswer>;
   private listClientApps?: MessagingOptions['listClientApps'];
   private presentClientApp?: MessagingOptions['presentClientApp'];
   private submitBrief?: MessagingOptions['submitBrief'];
@@ -367,6 +370,7 @@ export class Messaging extends EventEmitter {
     this.workspaces = opts.workspaces;
     this.onWorkspaceChange = opts.onWorkspaceChange;
     this.handleGoalTool = opts.handleGoalTool;
+    this.draftRoutine = opts.draftRoutine;
     this.listClientApps = opts.listClientApps;
     this.presentClientApp = opts.presentClientApp;
     this.submitBrief = opts.submitBrief;
@@ -1209,6 +1213,9 @@ export class Messaging extends EventEmitter {
       case 'goal':
         if (!this.handleGoalTool) return { text: 'Goals are not enabled on this host.', error: true };
         return this.handleGoalTool(caller, args);
+      case 'draft_routine':
+        if (!this.draftRoutine) return { text: 'Routines are not enabled on this host.', error: true };
+        return await this.draftRoutine(caller, args);
       case 'list_artifacts': {
         if (!this.listArtifacts) return { text: 'Spaces are not enabled on this host.', error: true };
         try {

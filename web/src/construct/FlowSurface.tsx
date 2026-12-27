@@ -84,6 +84,13 @@ import { ChevronLeftIcon, ChevronRightIcon, PlusIcon, XIcon } from './icons.tsx'
 import { reviewArtifact as submitArtifactReview } from './store.ts';
 import { WorkDetail } from './WorkDetail.tsx';
 import { WorkSurface } from './WorkSurface.tsx';
+import { RoutinesSurface } from './RoutinesSurface.tsx';
+import {
+  routinesStore,
+  setEditingRoutineId,
+  setRoutineComposerOpen,
+  toggleRoutineComposerOpen,
+} from '../state/routines.ts';
 import './flowSurface.css';
 
 const ARMING_DELAY_MS = 450;
@@ -193,6 +200,7 @@ function NowRow(props: NowRowProps) {
 export function FlowSurface(props: FlowSurfaceProps) {
   const ui = fromStore(flowStore);
   const workUi = fromStore(workStore);
+  const routinesUi = fromStore(routinesStore);
 
   // Explicit triage drill-in inside `Now` (null = calm `Now` list; non-null = focused approval/decision/goal card).
   const [openTriageItemId, setOpenTriageItemId] = createSignal<string | null>(null);
@@ -269,6 +277,15 @@ export function FlowSurface(props: FlowSurfaceProps) {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
 
       if (e.key === 'Escape') {
+        if (flowStore.get().displayMode === 'routines') {
+          if (routinesStore.get().composerOpen || routinesStore.get().editingId !== null) {
+            e.preventDefault();
+            e.stopPropagation();
+            setRoutineComposerOpen(false);
+            setEditingRoutineId(null);
+            return;
+          }
+        }
         if (workStore.get().captureOpen) {
           e.preventDefault();
           e.stopPropagation();
@@ -295,7 +312,11 @@ export function FlowSurface(props: FlowSurfaceProps) {
       if (inEditable) return;
       if (e.key.toLowerCase() === 'c' && !workStore.get().openWorkId && openTriageItemId() === null) {
         e.preventDefault();
-        setWorkCaptureOpen(true);
+        if (flowStore.get().displayMode === 'routines') {
+          setRoutineComposerOpen(true);
+        } else {
+          setWorkCaptureOpen(true);
+        }
       }
     };
 
@@ -1028,6 +1049,20 @@ export function FlowSurface(props: FlowSurfaceProps) {
           >
             Milestones
           </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={displayMode() === 'routines' ? 'true' : 'false'}
+            class={['tasks-tab-btn', { 'is-active': displayMode() === 'routines' }]}
+            onClick={() => {
+              setOpenTriageItemId(null);
+              closeWorkItemDetail();
+              setWorkCaptureOpen(false);
+              setFlowDisplayMode('routines');
+            }}
+          >
+            Routines
+          </button>
         </div>
 
         <div class="tasks-head-right">
@@ -1044,10 +1079,26 @@ export function FlowSurface(props: FlowSurfaceProps) {
           </Show>
           <button
             type="button"
-            class={['tasks-icon-btn', { 'is-active': workUi().captureOpen }]}
-            aria-label="New task or milestone"
-            aria-expanded={workUi().captureOpen ? 'true' : 'false'}
-            onClick={() => toggleWorkCaptureOpen()}
+            class={[
+              'tasks-icon-btn',
+              {
+                'is-active':
+                  displayMode() === 'routines' ? routinesUi().composerOpen : workUi().captureOpen,
+              },
+            ]}
+            aria-label={displayMode() === 'routines' ? 'New routine' : 'New task or milestone'}
+            aria-expanded={
+              (displayMode() === 'routines' ? routinesUi().composerOpen : workUi().captureOpen)
+                ? 'true'
+                : 'false'
+            }
+            onClick={() => {
+              if (displayMode() === 'routines') {
+                toggleRoutineComposerOpen();
+              } else {
+                toggleWorkCaptureOpen();
+              }
+            }}
           >
             <PlusIcon size={16} />
           </button>
@@ -1071,7 +1122,7 @@ export function FlowSurface(props: FlowSurfaceProps) {
           </Show>
 
           {/* Inline Quick Capture (hidden by default; revealed via `+` or pressing `C`, closes on submit or `Esc`) */}
-          <Show when={workUi().captureOpen}>
+          <Show when={displayMode() !== 'routines' && workUi().captureOpen}>
             <form class="work-capture" onSubmit={(e) => void handleQuickCaptureSubmit(e)}>
               <div class="work-capture-line">
                 <span class="work-capture-plus" aria-hidden="true">
@@ -1396,16 +1447,29 @@ export function FlowSurface(props: FlowSurfaceProps) {
           <Show
             when={displayMode() === 'focus'}
             fallback={
-              <WorkSurface
-                snapshot={snapshot()}
-                sessions={props.sessions}
-                spaceId={props.spaceId ?? 'main'}
-                now={props.now}
-                connected={props.connected}
-                onOpenThread={props.onOpenThread}
-                onPeekProof={props.onPeekProof}
-                onOpenArtifact={props.onOpenArtifact}
-              />
+              <Show
+                when={displayMode() === 'routines'}
+                fallback={
+                  <WorkSurface
+                    snapshot={snapshot()}
+                    sessions={props.sessions}
+                    spaceId={props.spaceId ?? 'main'}
+                    now={props.now}
+                    connected={props.connected}
+                    onOpenThread={props.onOpenThread}
+                    onPeekProof={props.onPeekProof}
+                    onOpenArtifact={props.onOpenArtifact}
+                  />
+                }
+              >
+                <RoutinesSurface
+                  sessions={props.sessions}
+                  spaceId={props.spaceId ?? 'main'}
+                  now={props.now}
+                  connected={props.connected}
+                  onOpenThread={props.onOpenThread}
+                />
+              </Show>
             }
           >
             {/* ---- `Now` View (Tactical — Human-Actionable Only) ---- */}

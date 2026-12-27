@@ -1,12 +1,17 @@
 import type {
   BackendId,
   CreateGoalRequest,
+  CreateRoutineRequest,
   FlowSnapshot,
   FlowSnoozeEntry,
   FlowUnlinkedSession,
   FlowWorkItem,
   GoalRecord,
+  ParseRoutineScheduleResult,
   PermissionMode,
+  RoutineRecord,
+  RoutineRunRecord,
+  UpdateRoutineRequest,
   WorkItem,
   WorkKind,
   WorkStatus,
@@ -217,6 +222,78 @@ export async function postArchiveWorkItem(
   body: { expectedRevision?: number; operationId?: string } = {},
 ): Promise<WorkItemMutationResponse> {
   return post<WorkItemMutationResponse>(`/api/work/${encodeURIComponent(workId)}/archive`, body);
+}
+
+// ---- Scheduled Routines API (`/api/routines*`) -----------------------------------------
+
+export interface RoutinesListResponse {
+  routines: RoutineRecord[];
+  recentRuns: Record<string, RoutineRunRecord[]>;
+}
+
+/** Fetches routines and up to 5 recent runs per routine (`GET /api/routines`). */
+export async function fetchRoutinesApi(opts: {
+  includeArchived?: boolean;
+  space?: string;
+  signal?: AbortSignal;
+} = {}): Promise<RoutinesListResponse> {
+  const params = new URLSearchParams();
+  if (opts.includeArchived) params.set('includeArchived', '1');
+  if (opts.space) params.set('space', opts.space);
+  const qs = params.toString();
+  const res = await fetch(`/api/routines${qs ? `?${qs}` : ''}`, {
+    cache: 'no-store',
+    ...(opts.signal ? { signal: opts.signal } : {}),
+  });
+  if (res.status === 401) unpaired.set(true);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new ApiError(data?.error ?? `Could not load routines (${res.status})`, res.status);
+  return data as RoutinesListResponse;
+}
+
+/** Parses natural-language or 5-field cron schedule text (`POST /api/routines/parse-schedule`). */
+export async function parseRoutineScheduleApi(text: string): Promise<ParseRoutineScheduleResult> {
+  return post<ParseRoutineScheduleResult>('/api/routines/parse-schedule', { text });
+}
+
+/** Creates a new Routine (`POST /api/routines`). */
+export async function postRoutineApi(req: CreateRoutineRequest): Promise<{ routine: RoutineRecord }> {
+  return post<{ routine: RoutineRecord }>('/api/routines', req);
+}
+
+/** Updates an existing Routine (`PATCH /api/routines/:id`) with optimistic revision concurrency. */
+export async function patchRoutineApi(id: string, body: UpdateRoutineRequest): Promise<{ routine: RoutineRecord }> {
+  return patch<{ routine: RoutineRecord }>(`/api/routines/${encodeURIComponent(id)}`, body);
+}
+
+/** Manually triggers a Routine run (`POST /api/routines/:id/run`). */
+export async function postRunRoutineApi(
+  id: string,
+  body: { ignoreQuotaPace?: boolean } = {},
+): Promise<{ routine: RoutineRecord; run: RoutineRunRecord }> {
+  return post<{ routine: RoutineRecord; run: RoutineRunRecord }>(
+    `/api/routines/${encodeURIComponent(id)}/run`,
+    body,
+  );
+}
+
+/** Archives a Routine without deleting run history (`POST /api/routines/:id/archive`). */
+export async function postArchiveRoutineApi(
+  id: string,
+  body: { expectedRevision?: number } = {},
+): Promise<{ routine: RoutineRecord }> {
+  return post<{ routine: RoutineRecord }>(`/api/routines/${encodeURIComponent(id)}/archive`, body);
+}
+
+/** Fetches recent runs for a specific Routine (`GET /api/routines/:id/runs`). */
+export async function fetchRoutineRunsApi(id: string, limit = 20): Promise<{ runs: RoutineRunRecord[] }> {
+  const res = await fetch(`/api/routines/${encodeURIComponent(id)}/runs?limit=${encodeURIComponent(String(limit))}`, {
+    cache: 'no-store',
+  });
+  if (res.status === 401) unpaired.set(true);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new ApiError(data?.error ?? `Could not load routine runs (${res.status})`, res.status);
+  return data as { runs: RoutineRunRecord[] };
 }
 
 export const sessionPath = (id: string, action: string) => `/api/sessions/${encodeURIComponent(id)}/${action}`;

@@ -37,6 +37,7 @@ export const SUPERSPACE_TOOLS = [
   'desktop_act',
   'desktop_point',
   'desktop_request_grant',
+  'draft_routine',
 ] as const;
 export type SuperspaceToolName = (typeof SUPERSPACE_TOOLS)[number];
 
@@ -2372,3 +2373,129 @@ export interface ForwardSelectedFindingsResult {
   omittedIds?: string[];
   stale?: boolean;
 }
+
+// ---- Scheduled Autonomous Routines (Host RoutineScheduler + Quiet ADHD Surfacing) ------
+
+export const ROUTINE_SCHEDULE_KINDS = ['daily', 'weekdays', 'weekly', 'interval', 'cron'] as const;
+export type RoutineScheduleKind = (typeof ROUTINE_SCHEDULE_KINDS)[number];
+
+/** Parsed schedule specification (`days` uses JS `Date.prototype.getDay()` 0=Sun..6=Sat). */
+export interface RoutineScheduleSpec {
+  kind: RoutineScheduleKind;
+  hour?: number;
+  minute?: number;
+  days?: number[];
+  intervalMinutes?: number;
+  cron?: string;
+  label: string;
+}
+
+export const ROUTINE_SESSION_MODES = ['fresh_worktree', 'rolling_session'] as const;
+export type RoutineSessionMode = (typeof ROUTINE_SESSION_MODES)[number];
+
+export const ROUTINE_RUN_TRIGGERS = ['schedule', 'manual', 'catchup'] as const;
+export type RoutineRunTrigger = (typeof ROUTINE_RUN_TRIGGERS)[number];
+
+export const ROUTINE_RUN_STATUSES = [
+  'running',
+  'completed_quiet',
+  'surfaced',
+  'needs_human',
+  'failed',
+  'deferred_quota',
+  'skipped_overlap',
+  'cancelled',
+] as const;
+export type RoutineRunStatus = (typeof ROUTINE_RUN_STATUSES)[number];
+
+export interface RoutineRecord {
+  id: string;
+  spaceId: string;
+  title: string;
+  prompt: string;
+  cwd: string;
+  projectKey?: string;
+  backend: BackendId;
+  profile?: string;
+  model?: string;
+  sessionMode: RoutineSessionMode;
+  scheduleText: string;
+  scheduleSpec: RoutineScheduleSpec;
+  timezone: string;
+  enabled: boolean;
+  draftedBy?: string;
+  skipWhenQuotaTight: boolean;
+  checkCommand?: string;
+  maxTurns: number;
+  maxWallMs: number;
+  rollingSessionId?: string;
+  nextRunAt?: number;
+  lastRunAt?: number;
+  lastRunId?: string;
+  lastRunStatus?: RoutineRunStatus;
+  lastSummary?: string;
+  revision: number;
+  createdAt: number;
+  updatedAt: number;
+  archivedAt?: number;
+}
+
+export interface RoutineRunRecord {
+  id: string;
+  routineId: string;
+  trigger: RoutineRunTrigger;
+  status: RoutineRunStatus;
+  startedAt: number;
+  finishedAt?: number;
+  sessionId?: string;
+  goalId?: string;
+  workId?: string;
+  worktreePath?: string;
+  summary?: string;
+  reason?: string;
+  hasChanges?: boolean;
+  surfacedToNow?: boolean;
+}
+
+export interface CreateRoutineRequest {
+  spaceId?: string;
+  title?: string;
+  prompt: string;
+  cwd: string;
+  projectKey?: string;
+  backend?: BackendId;
+  profile?: string;
+  model?: string;
+  sessionMode?: RoutineSessionMode;
+  scheduleText: string;
+  timezone?: string;
+  enabled?: boolean;
+  skipWhenQuotaTight?: boolean;
+  checkCommand?: string;
+  maxTurns?: number;
+  maxWallMs?: number;
+}
+
+export interface UpdateRoutineRequest {
+  title?: string;
+  prompt?: string;
+  cwd?: string;
+  projectKey?: string | null;
+  backend?: BackendId;
+  profile?: string | null;
+  model?: string | null;
+  sessionMode?: RoutineSessionMode;
+  scheduleText?: string;
+  timezone?: string;
+  enabled?: boolean;
+  skipWhenQuotaTight?: boolean;
+  checkCommand?: string | null;
+  maxTurns?: number;
+  maxWallMs?: number;
+  rollingSessionId?: string | null;
+  expectedRevision?: number;
+}
+
+export type ParseRoutineScheduleResult =
+  | { ok: true; scheduleText: string; scheduleSpec: RoutineScheduleSpec; nextRunAt: number }
+  | { ok: false; error: string };
