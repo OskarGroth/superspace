@@ -222,8 +222,9 @@ interface PlannedRequestTarget {
   backend: BackendId;
   model?: string;
   profile?: string;
-  /** Recorded on uncertain sticky delivery (`beforeWrite: false`) so retries reconcile against original child + baseline + context cursor. */
+  /** Recorded on uncertain sticky delivery (`beforeWrite: false`) so retries reconcile against original child + baseline + context cursor + prompt boundary. */
   uncertainChildId?: string;
+  uncertainBoundary?: string;
   uncertainBaselineTurnAt?: number | null;
   uncertainBaselineReplyDigest?: string | null;
   uncertainBaselineError?: string | null;
@@ -235,8 +236,9 @@ interface PlannedRequestTarget {
 interface PendingChildDispatch {
   mentionId: string;
   baselineTurnAt: number | null;
-  /** Flipped to true only once `assertBeforeWrite` approves our actual send/start write (ignores catch-up turns before write). */
-  writeApproved: boolean;
+  baselineError: string | null;
+  /** Flipped to true ONLY inside `onWritten` once bytes hit the live runner socket (after any runner replacement/startup). */
+  writeCommitted: boolean;
   turnStartedAt?: number;
   interrupted?: boolean;
   turnEnded?: ChildTurnEndedEvent;
@@ -741,6 +743,46 @@ export function buildForwardMentionMessage(input: {
     capped,
     `<<<END_${boundary}>>>`,
   ].join('\n');
+}
+
+/**
+ * Scans a child session's transcript entries for the exact user turn carrying our mention prompt's
+ * fresh random `boundary` (e.g. `<<<SUPERSPACE_MENTION_CTX_...>>>`) and extracts ONLY the assistant
+ * reply immediately following THAT user turn (never bleeding a subsequent user turn's reply!).
+ */
+function extractMatchedMentionReply(
+  entries: Entry[],
+  boundary: string | undefined,
+): { matched: boolean; hasLaterUserTurn: boolean; reply?: string } {
+  if (!boundary || entries.length === 0) {
+    return { matched: false, hasLaterUserTurn: false };
+  }
+  const needle = `<<<${boundary}>>>`;
+  let matchIdx = -1;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const e = entries[i]!;
+    if (e.kind === 'user' && e.text.includes(needle)) {
+      matchIdx = i;
+      break;
+    }
+  }
+  if (matchIdx < 0) {
+    return { matched: false, hasLaterUserTurn: false };
+  }
+  let hasLaterUserTurn = false;
+  const replyParts: string[] = [];
+  for (let i = matchIdx + 1; i < entries.length; i++) {
+    const e = entries[i]!;
+    if (e.kind === 'user') {
+      hasLaterUserTurn = true;
+      break;
+    }
+    if (e.kind === 'assistant' && e.text.trim()) {
+      replyParts.push(e.text.trim());
+    }
+  }
+  const reply = replyParts.length > 0 ? replyParts.join('\n\n') : undefined;
+  return { matched: true, hasLaterUserTurn, ...(reply ? { reply } : {}) };
 }
 
 export class MentionCoordinator {
@@ -1255,6 +1297,7 @@ export class MentionCoordinator {
         let baselineReplyDigest: string | null = null;
         let baselineError: string | null = null;
         let screenedCount = 0;
+        let recoveredOutcome: { status: 'completed'; reply: string } | { status: 'failed'; error: string } | undefined;
 
         const liveAfterParentCheck = () => {
           const liveMeta = this.driver.meta(parentSessionId);
@@ -1279,12 +1322,14 @@ export class MentionCoordinator {
 
         // P1-3: Reconcile a previously uncertain sticky delivery (`beforeWrite: false`) ONLY when
         // `driver.delivery(origChildId, deliveryCid)` confirms `'read'` or `'unread'`, preserving BOTH
-        // the original pre-dispatch baseline AND the original attempt's context cursor!
+        // the original pre-dispatch baseline AND the original attempt's context cursor, AND verifying
+        // via child transcript matching that we never return a subsequent unrelated turn's reply!
         if (target.uncertainChildId) {
           const origChildId = target.uncertainChildId;
           const origBaselineAt = target.uncertainBaselineTurnAt ?? null;
           const origBaselineDigest = target.uncertainBaselineReplyDigest ?? null;
           const origBaselineError = target.uncertainBaselineError ?? null;
+          const origBoundary = target.uncertainBoundary;
           const origCursor: EntriesCursorSnapshot = {
             watermarkMs: target.uncertainContextWatermarkMs ?? null,
             entryId: target.uncertainContextEntryId ?? null,
@@ -1297,17 +1342,45 @@ export class MentionCoordinator {
               : 'unknown';
 
           if (dState === 'read' || dState === 'unread') {
-            // Confirmed delivery of our original message: bind row to original child, baseline, and context cursor!
             childSessionId = origChildId;
             reusedSession = true;
             baselineTurnAt = origBaselineAt;
             baselineReplyDigest = origBaselineDigest;
             baselineError = origBaselineError;
             effectiveCursorSnap = origCursor;
+
+            // If delivery is `'read'` and the child already has transcript entries, match OUR prompt's
+            // exact turn so a subsequent unrelated direct turn in the child thread can NEVER bleed in!
+            if (dState === 'read') {
+              const origLive = this.driver.live(origChildId);
+              const childCtx = await this.loadSource(origChildId).catch(() => undefined);
+              const childEntries = childCtx?.entries ?? [];
+              const hasUserEntries = childEntries.some((e) => e.kind === 'user');
+              if (hasUserEntries && origBoundary) {
+                const matched = extractMatchedMentionReply(childEntries, origBoundary);
+                if (matched.matched) {
+                  if (matched.hasLaterUserTurn) {
+                    // A later user turn already ran on the child! Use ONLY our matched turn's reply (never `lastTurn`).
+                    recoveredOutcome = matched.reply
+                      ? { status: 'completed', reply: matched.reply }
+                      : { status: 'failed', error: 'Mention turn did not produce a reply before a later turn ran' };
+                  } else if (origLive?.phase !== 'working' && origLive?.phase !== 'starting' && matched.reply) {
+                    recoveredOutcome = { status: 'completed', reply: matched.reply };
+                  }
+                } else if (origLive?.phase !== 'working' && origLive?.phase !== 'starting') {
+                  // Child transcript has user turns, none matching our boundary: refuse to attribute an unrelated reply!
+                  recoveredOutcome = {
+                    status: 'failed',
+                    error: 'Could not verify the original mention reply in the sidekick transcript',
+                  };
+                }
+              }
+            }
           } else {
             // Delivery was `'lost'` or `'unknown'` (never confirmed): NEVER bind an unrelated subsequent turn!
             // Clear uncertain markers, mint a distinct retry delivery ID, and re-dispatch cleanly with current baseline & cursor.
             delete target.uncertainChildId;
+            delete target.uncertainBoundary;
             delete target.uncertainBaselineTurnAt;
             delete target.uncertainBaselineReplyDigest;
             delete target.uncertainBaselineError;
@@ -1340,14 +1413,16 @@ export class MentionCoordinator {
           const candidateBaselineAt = prevTurn.at ?? null;
           const candidateBaselineDigest = prevTurn.reply ? digestText(prevTurn.reply) : null;
           const candidateBaselineError = liveNow?.error ?? null;
+          let sentBoundary: string | undefined;
 
           this.inflightChildren.add(candidateId);
-          // P1-2: Register synchronous turn-event buffer BEFORE awaiting driver.send(), gated by
-          // `writeApproved` (flipped true inside `assertBeforeWrite`) so catch-up turns before write are ignored!
+          // P1-2: Register synchronous turn-event buffer BEFORE awaiting driver.send(), gated strictly by
+          // `writeCommitted` (flipped true inside `onWritten` AFTER runner replacement & actual socket write!).
           const pendingEntry: PendingChildDispatch = {
             mentionId,
             baselineTurnAt: candidateBaselineAt,
-            writeApproved: false,
+            baselineError: candidateBaselineError,
+            writeCommitted: false,
           };
           this.pendingDispatches.set(candidateId, pendingEntry);
           try {
@@ -1367,10 +1442,6 @@ export class MentionCoordinator {
               ) {
                 throw new DriveError(412, 'Sticky sidekick changed before send', { beforeWrite: true });
               }
-              // Refresh baseline right at write approval in case an unrelated turn caught up before our write.
-              const latestPrevTurn = this.driver.lastTurn(candidateId);
-              pendingEntry.baselineTurnAt = latestPrevTurn.at ?? candidateBaselineAt;
-              pendingEntry.writeApproved = true;
             };
 
             const builtPrompt = buildMentionPrompt({
@@ -1380,19 +1451,27 @@ export class MentionCoordinator {
               changes: ctx.changes,
               ...(plan.sticky.lastConsumedCursor ? { deltaCursor: plan.sticky.lastConsumedCursor } : {}),
             });
+            sentBoundary = builtPrompt.boundary;
             screenedCount = builtPrompt.screenedSecrets.length;
 
             await this.driver.send(candidateId, builtPrompt.prompt, req.by, effectiveDeliveryCid, [], {
               idleOnly: true,
               allowResume: true,
               assertBeforeWrite: assertStickyChildStillEligible,
+              onWritten: () => {
+                const latestPrevTurn = this.driver.lastTurn(candidateId);
+                const latestLive = this.driver.live(candidateId);
+                pendingEntry.baselineTurnAt = latestPrevTurn.at ?? candidateBaselineAt;
+                pendingEntry.baselineError = latestLive?.error ?? null;
+                pendingEntry.writeCommitted = true;
+              },
             });
 
             childSessionId = candidateId;
             reusedSession = true;
             baselineTurnAt = pendingEntry.baselineTurnAt;
             baselineReplyDigest = candidateBaselineDigest;
-            baselineError = candidateBaselineError;
+            baselineError = pendingEntry.baselineError;
           } catch (err) {
             // Re-check parent validity first (if assertBeforeWrite threw because parent was archived/deleted).
             try {
@@ -1424,7 +1503,7 @@ export class MentionCoordinator {
               reusedSession = true;
               baselineTurnAt = pendingEntry.baselineTurnAt;
               baselineReplyDigest = candidateBaselineDigest;
-              baselineError = candidateBaselineError;
+              baselineError = pendingEntry.baselineError;
             } else {
               this.pendingDispatches.delete(candidateId);
               const provenPreWrite =
@@ -1433,13 +1512,14 @@ export class MentionCoordinator {
                   (err.beforeWrite === true || err.status === 404 || err.status === 412));
 
               if (!provenPreWrite) {
-                // P1-3: Persist original child + original baseline + original context cursor on the request plan
-                // so retry with same clientId reconciles cleanly without skipping new parent turns!
+                // P1-3: Persist original child + prompt boundary + baseline + context cursor on the request plan
+                // so retry with same clientId reconciles strictly to our own prompt turn!
                 if (clientId) {
                   target.uncertainChildId = candidateId;
+                  target.uncertainBoundary = sentBoundary;
                   target.uncertainBaselineTurnAt = pendingEntry.baselineTurnAt;
                   target.uncertainBaselineReplyDigest = candidateBaselineDigest;
-                  target.uncertainBaselineError = candidateBaselineError;
+                  target.uncertainBaselineError = pendingEntry.baselineError;
                   target.uncertainContextWatermarkMs = cursorSnap.watermarkMs;
                   target.uncertainContextEntryId = cursorSnap.entryId;
                   target.uncertainContextEntryCount = cursorSnap.entryCount;
@@ -1473,49 +1553,58 @@ export class MentionCoordinator {
           });
           screenedCount = builtInitial.screenedSecrets.length;
 
-          // P1-4: If `startedBy(deliveryCid)` finds an existing child, verify PROVEN prompt delivery
-          // (`delivery === 'read' | 'unread'` or `lastTurn.at !== undefined`); NEVER treat `starting` with
-          // `delivery === 'unknown'` as delivered! Re-dispatch with a distinct retry ID and persist it.
+          // P1-4: If `startedBy(deliveryCid)` finds an existing child, treat prompt as reached ONLY when
+          // `delivery === 'read' | 'unread'` (NEVER on `turnExisting.at !== undefined` or `starting` with `unknown`!).
+          // Otherwise ALWAYS re-dispatch with distinct retry ID `${deliveryCid}:r1` and persist it!
           const alreadyStarted = typeof this.driver.startedBy === 'function'
             ? this.driver.startedBy(effectiveDeliveryCid)
             : undefined;
           if (alreadyStarted && alreadyStarted.reviewOf === parentSessionId) {
             const existingId = alreadyStarted.id;
             const dState = this.driver.delivery(existingId, effectiveDeliveryCid);
-            const turnExisting = this.driver.lastTurn(existingId);
-            const promptReached =
-              dState === 'read' || dState === 'unread' || turnExisting.at !== undefined;
+            const promptReached = dState === 'read' || dState === 'unread';
 
             if (!promptReached) {
               const retryDeliveryCid = `${effectiveDeliveryCid}:r1`;
+              const prevExistingTurn = this.driver.lastTurn(existingId);
+              const prevExistingLive = this.driver.live(existingId);
               const pendingRetry: PendingChildDispatch = {
                 mentionId,
-                baselineTurnAt: null,
-                writeApproved: false,
+                baselineTurnAt: prevExistingTurn.at ?? null,
+                baselineError: prevExistingLive?.error ?? null,
+                writeCommitted: false,
               };
               this.pendingDispatches.set(existingId, pendingRetry);
               try {
                 await this.driver.send(existingId, builtInitial.prompt, req.by, retryDeliveryCid, [], {
                   idleOnly: true,
                   allowResume: true,
-                  assertBeforeWrite: () => {
-                    assertParentStillActive();
-                    pendingRetry.writeApproved = true;
+                  assertBeforeWrite: assertParentStillActive,
+                  onWritten: () => {
+                    const latestTurn = this.driver.lastTurn(existingId);
+                    const latestLive = this.driver.live(existingId);
+                    pendingRetry.baselineTurnAt = latestTurn.at ?? pendingRetry.baselineTurnAt;
+                    pendingRetry.baselineError = latestLive?.error ?? null;
+                    pendingRetry.writeCommitted = true;
                   },
                 });
                 effectiveDeliveryCid = retryDeliveryCid;
                 target.deliveryClientId = retryDeliveryCid;
                 persistRequestPlan();
+                baselineTurnAt = pendingRetry.baselineTurnAt;
+                baselineReplyDigest = prevExistingTurn.reply ? digestText(prevExistingTurn.reply) : null;
+                baselineError = pendingRetry.baselineError;
               } catch (err) {
                 this.pendingDispatches.delete(existingId);
                 throw err;
               }
+            } else {
+              baselineTurnAt = null;
+              baselineReplyDigest = null;
+              baselineError = null;
             }
             childSessionId = existingId;
             reusedSession = false;
-            baselineTurnAt = null;
-            baselineReplyDigest = null;
-            baselineError = null;
           } else {
             let registeredChildId: string | undefined;
             try {
@@ -1539,7 +1628,8 @@ export class MentionCoordinator {
                   this.pendingDispatches.set(newId, {
                     mentionId,
                     baselineTurnAt: null,
-                    writeApproved: true,
+                    baselineError: null,
+                    writeCommitted: true,
                   });
                 },
               });
@@ -1623,8 +1713,17 @@ export class MentionCoordinator {
         });
 
         this.emitUpdateImmediate(parentSessionId, mentionId);
-        // P1-2: Replay any buffered synchronous lifecycle events captured during dispatch before DB insert!
-        if (pendingEvents?.interrupted) {
+        if (recoveredOutcome) {
+          const insertedRow = this.getMentionRow(parentSessionId, mentionId);
+          if (insertedRow && insertedRow.status === 'running') {
+            if (recoveredOutcome.status === 'completed') {
+              this.settleMentionCompleted(insertedRow, recoveredOutcome.reply, this.now());
+            } else {
+              this.settleMentionFailed(insertedRow, recoveredOutcome.error, this.now());
+            }
+          }
+        } else if (pendingEvents?.interrupted) {
+          // P1-2: Replay any buffered synchronous lifecycle events captured AFTER writeCommitted!
           this.onChildTurnInterrupted(childSessionId);
         } else if (pendingEvents?.turnEnded) {
           this.onChildTurnEnded(childSessionId, pendingEvents.turnEnded);
@@ -1736,7 +1835,7 @@ export class MentionCoordinator {
     const row = this.getRunningMentionForChild(childSessionId);
     if (!row) {
       const pending = this.pendingDispatches.get(childSessionId);
-      if (pending && pending.writeApproved && pending.turnStartedAt === undefined) {
+      if (pending && pending.writeCommitted && pending.turnStartedAt === undefined) {
         pending.turnStartedAt = ev.turnStartedAt ?? this.now();
       }
       return;
@@ -1757,7 +1856,7 @@ export class MentionCoordinator {
     const row = this.getRunningMentionForChild(childSessionId);
     if (!row) {
       const pending = this.pendingDispatches.get(childSessionId);
-      if (pending && pending.writeApproved) pending.interrupted = true;
+      if (pending && pending.writeCommitted) pending.interrupted = true;
       return;
     }
     this.settleMentionFailed(row, 'Interrupted before finishing', this.now());
@@ -1772,7 +1871,7 @@ export class MentionCoordinator {
     const row = this.getRunningMentionForChild(childSessionId);
     if (!row) {
       const pending = this.pendingDispatches.get(childSessionId);
-      if (pending && pending.writeApproved) {
+      if (pending && pending.writeCommitted) {
         // Ignore stale catch-up turn-ended events whose lastTurnAt did not advance past baseline (unless error/interrupted).
         const staleCatchUp =
           !ev.error &&

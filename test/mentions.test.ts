@@ -30,6 +30,7 @@ interface FakeSession {
   stopped: number;
   sendFailWith?: Error;
   onBeforeSend?: () => Promise<void> | void;
+  onDuringPrep?: () => Promise<void> | void;
   onAfterSend?: () => Promise<void> | void;
 }
 
@@ -151,6 +152,11 @@ function createFakeDriver() {
         throw err;
       }
       opts?.assertBeforeWrite?.();
+      if (s.onDuringPrep) {
+        const prepHook = s.onDuringPrep;
+        s.onDuringPrep = undefined;
+        await prepHook();
+      }
       if (opts?.idleOnly && (s.live.phase === 'working' || s.live.phase === 'starting' || s.live.pending.length > 0)) {
         throw new DriveError(409, 'Session is currently working');
       }
@@ -159,6 +165,7 @@ function createFakeDriver() {
       }
       s.live.phase = 'working';
       s.sent.push({ text, clientId, opts });
+      opts?.onWritten?.();
       if (s.onAfterSend) {
         const afterHook = s.onAfterSend;
         s.onAfterSend = undefined;
@@ -1694,7 +1701,11 @@ describe('Pass-3 Surgical Edge-Case Regressions (P1-2, P1-3, P1-4, P1-5, P2-6)',
     const coordinator = new MentionCoordinator({
       driver: fake.driver,
       db,
-      loadSource: async () => ({ title: 'P', entries, isArchived: () => false }),
+      loadSource: async (sid) => ({
+        title: sid,
+        entries: sid === 'parent-1' ? entries : [],
+        isArchived: () => false,
+      }),
       modelsForBackend: () => [{ value: 'default', label: 'Default' }],
       now: () => clock,
     });
@@ -1890,5 +1901,144 @@ describe('Pass-3 Surgical Edge-Case Regressions (P1-2, P1-3, P1-4, P1-5, P2-6)',
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+});
+
+describe('Pass-4 Final Surgical Regressions (P1-2 onWritten, P1-3 transcript match, P1-4 strict delivery)', () => {
+  it('P1-2: stale runner exit during replaceRunnerIfStale (after assertBeforeWrite, before onWritten) does NOT fail the new mention', async () => {
+    const db = createTestDb();
+    const fake = createFakeDriver();
+    fake.addSession('parent-1', { backend: 'claude', phase: 'idle' });
+    let clock = 1_700_700_000_000;
+    const coordinator = new MentionCoordinator({
+      driver: fake.driver,
+      db,
+      loadSource: async () => ({ title: 'P', entries: [], isArchived: () => false }),
+      modelsForBackend: () => [{ value: 'default', label: 'Default' }],
+      now: () => clock,
+    });
+    openCoords.push(coordinator);
+
+    const { mentions: [m1] } = await coordinator.createMentions('parent-1', { text: '@Codex turn 1' });
+    const child = fake.sessions.get(m1!.childSessionId)!;
+    clock += 500;
+    child.live.phase = 'idle';
+    child.lastTurn = { at: clock, reply: 'Turn 1 answer' };
+    coordinator.onChildTurnEnded(m1!.childSessionId, { phase: 'idle', lastTurnAt: clock, reply: 'Turn 1 answer' });
+
+    // Simulate old runner exiting with error AFTER assertBeforeWrite ran (during replaceRunnerIfStale)
+    // and BEFORE onWritten commits our prompt to the fresh runner!
+    child.onDuringPrep = () => {
+      coordinator.onChildTurnEnded(m1!.childSessionId, {
+        phase: 'exited',
+        error: 'Old runner stopped for replacement',
+      });
+    };
+
+    const { mentions: [m2] } = await coordinator.createMentions('parent-1', { text: '@Codex turn 2 after runner swap' });
+    // Mention MUST remain `running` (the pre-write runner swap exit was ignored)!
+    expect(m2!.status).toBe('running');
+    expect(m2!.error).toBeUndefined();
+  });
+
+  it('P1-3: uncertain delivery recovery matches OUR prompt in child transcript and NEVER returns a later unrelated direct turn reply', async () => {
+    const db = createTestDb();
+    const fake = createFakeDriver();
+    fake.addSession('parent-1', { backend: 'claude', phase: 'idle' });
+    let clock = 1_700_710_000_000;
+    let childEntries: Entry[] = [];
+
+    const coordinator = new MentionCoordinator({
+      driver: fake.driver,
+      db,
+      loadSource: async (sid) => ({
+        title: sid,
+        entries: sid === 'parent-1' ? [] : childEntries,
+        isArchived: () => false,
+      }),
+      modelsForBackend: () => [{ value: 'default', label: 'Default' }],
+      now: () => clock,
+    });
+    openCoords.push(coordinator);
+
+    const { mentions: [m1] } = await coordinator.createMentions('parent-1', { text: '@Codex turn 1' });
+    const child = fake.sessions.get(m1!.childSessionId)!;
+    clock += 500;
+    child.live.phase = 'idle';
+    child.lastTurn = { at: clock, reply: 'Turn 1 answer' };
+    coordinator.onChildTurnEnded(m1!.childSessionId, { phase: 'idle', lastTurnAt: clock, reply: 'Turn 1 answer' });
+
+    // Attempt 1 of Turn 2 fails with uncertain delivery (`beforeWrite: false`), persisting `uncertainBoundary`.
+    child.sendFailWith = new DriveError(502, 'Disconnect after write', { beforeWrite: false });
+    await expect(
+      coordinator.createMentions('parent-1', { text: '@Codex check memory leak', clientId: 'p13-transcript-cid' }),
+    ).rejects.toMatchObject({ status: 502 });
+
+    // Extract the exact persisted `uncertainBoundary` to simulate the child's actual transcript:
+    // 1) Our mention prompt + its real answer
+    // 2) Followed by a LATER direct user turn + unrelated reply now sitting in `driver.lastTurn`!
+    const reqRow = db.sql
+      .prepare('SELECT targets_json FROM inline_mention_requests WHERE client_id = ?')
+      .get('p13-transcript-cid') as { targets_json: string };
+    const savedBoundary = (JSON.parse(reqRow.targets_json) as Array<{ uncertainBoundary?: string }>)[0]!.uncertainBoundary!;
+    expect(savedBoundary).toMatch(/^SUPERSPACE_MENTION_CTX_[a-f0-9]{12}$/);
+
+    child.sent.push({ text: 'attempt-1', clientId: 'mnt:parent-1:p13-transcript-cid:codex' });
+    childEntries = [
+      { id: 'c-u1', kind: 'user', text: `<<<${savedBoundary}>>>\ncheck memory leak`, images: 0 },
+      { id: 'c-a1', kind: 'assistant', text: 'REAL MENTION REPLY FOR MEMORY LEAK' },
+      { id: 'c-u2', kind: 'user', text: 'Direct unrelated follow-up by user in child thread', images: 0 },
+      { id: 'c-a2', kind: 'assistant', text: 'UNRELATED LATER TURN REPLY' },
+    ];
+    clock += 1_000;
+    child.live.phase = 'idle';
+    child.lastTurn = { at: clock, reply: 'UNRELATED LATER TURN REPLY' };
+
+    // Retrying with same clientId MUST return ONLY 'REAL MENTION REPLY FOR MEMORY LEAK', never 'UNRELATED LATER TURN REPLY'!
+    const recovered = await coordinator.createMentions('parent-1', {
+      text: '@Codex check memory leak',
+      clientId: 'p13-transcript-cid',
+    });
+    expect(recovered.mentions[0]!.status).toBe('completed');
+    expect(recovered.mentions[0]!.replyText).toBe('REAL MENTION REPLY FOR MEMORY LEAK');
+  });
+
+  it('P1-4: startedBy(deliveryCid) with unknown delivery AND a pre-existing unrelated turn ALWAYS re-dispatches with :r1 and does not steal the unrelated reply', async () => {
+    const db = createTestDb();
+    const fake = createFakeDriver();
+    fake.addSession('parent-1', { backend: 'claude', phase: 'idle' });
+    let clock = 1_700_720_000_000;
+    const coordinator = new MentionCoordinator({
+      driver: fake.driver,
+      db,
+      loadSource: async () => ({ title: 'P', entries: [], isArchived: () => false }),
+      modelsForBackend: () => [{ value: 'default', label: 'Default' }],
+      now: () => clock,
+    });
+    openCoords.push(coordinator);
+
+    const origCid = 'mnt:parent-1:p14-unrelated-turn-cid:codex';
+    const existingChild = fake.addSession('existing-child', {
+      backend: 'codex',
+      reviewOf: 'parent-1',
+      phase: 'idle',
+    });
+    existingChild.meta.clientId = origCid;
+    // Child already has an unrelated turn completed (`lastTurn.at !== undefined`), while `origCid` is `'unknown'`!
+    existingChild.lastTurn = { at: clock, reply: 'PRE-EXISTING UNRELATED REPLY' };
+
+    const res = await coordinator.createMentions('parent-1', {
+      text: '@Codex my actual question',
+      clientId: 'p14-unrelated-turn-cid',
+    });
+    // MUST have re-dispatched with `:r1` and stay `running` (NOT completed with 'PRE-EXISTING UNRELATED REPLY')!
+    expect(existingChild.sent).toHaveLength(1);
+    expect(existingChild.sent[0]!.clientId).toBe(`${origCid}:r1`);
+    expect(res.mentions[0]!.status).toBe('running');
+    expect(res.mentions[0]!.replyText).toBeUndefined();
+    const persisted = db.sql
+      .prepare('SELECT delivery_client_id FROM inline_mentions WHERE id = ?')
+      .get(res.mentions[0]!.id) as { delivery_client_id: string };
+    expect(persisted.delivery_client_id).toBe(`${origCid}:r1`);
   });
 });

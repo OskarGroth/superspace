@@ -69,6 +69,8 @@ export interface SendOptions {
   assertTargetMode?: (mode: PermissionMode) => void;
   /** Optional final synchronous check executed inside the socket connect callback immediately before writing bytes. */
   assertBeforeWrite?: () => void;
+  /** Optional synchronous callback invoked right after bytes are written to the live runner socket (after any runner replacement/startup). */
+  onWritten?: () => void;
 }
 
 /** True when switching permission modes crosses a launch-time capability/sandbox boundary and requires runner replacement. */
@@ -1230,7 +1232,7 @@ export class Driver extends EventEmitter {
           tagPreWrite(err);
         }
         try {
-          await this.command(d, cmd, undefined, check!);
+          await this.command(d, cmd, undefined, check!, opts?.onWritten);
         } catch (err) {
           if (err instanceof DriveError && err.status === 409) {
             throw new DriveError(409, 'The original session has ended — confirm "Resume & send" to wake it with these findings', { beforeWrite: err.beforeWrite });
@@ -1267,7 +1269,7 @@ export class Driver extends EventEmitter {
           tagPreWrite(err);
         }
         try {
-          await this.command(d, cmd, undefined, check!);
+          await this.command(d, cmd, undefined, check!, opts?.onWritten);
         } catch (err) {
           // NEVER retry an uncertain post-write socket error (e.g. ECONNRESET after write); only retry proven pre-write 409s!
           if (!(err instanceof DriveError && err.status === 409 && err.beforeWrite === true)) throw err;
@@ -1276,6 +1278,7 @@ export class Driver extends EventEmitter {
             if (clientId && d.state.sent.has(clientId)) {
               const dedupCheck = await revalidateBeforeWrite();
               dedupCheck();
+              opts?.onWritten?.();
               return;
             }
             // The runner went away before any bytes were written: start it again once (only if still authorized).
@@ -1286,7 +1289,7 @@ export class Driver extends EventEmitter {
           } catch (retryPrepErr) {
             tagPreWrite(retryPrepErr);
           }
-          await this.command(d, cmd, undefined, check!);
+          await this.command(d, cmd, undefined, check!, opts?.onWritten);
         }
       }
       // Sync state from stream.jsonl before dropping checkout activity so destructive git ops
@@ -1897,6 +1900,7 @@ export class Driver extends EventEmitter {
     cmd: { op: string; [key: string]: unknown },
     pinnedInfo?: RunnerInfo,
     beforeWrite?: (info: RunnerInfo) => void,
+    onWritten?: () => void,
   ): Promise<void> {
     const info = pinnedInfo ?? (await this.runnerInfo(d.dir));
     if (!info) throw new DriveError(409, 'The session is not running', { beforeWrite: true });
@@ -1921,6 +1925,7 @@ export class Driver extends EventEmitter {
         }
         wroteBytes = true;
         sock.end(JSON.stringify({ ...cmd, key: info.key }) + '\n');
+        onWritten?.();
       });
       sock.on('close', (hadError) => !hadError && !rejected && resolve());
       sock.on('error', (err: NodeJS.ErrnoException) => {
