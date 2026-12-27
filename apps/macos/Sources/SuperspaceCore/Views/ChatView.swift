@@ -2884,18 +2884,28 @@ public enum ChatView {
                                 }
                                 for seg in richLine.segments {
                                     let sx = contentX + seg.xOffsetPt
-                                    if seg.kind == .code {
-                                        let codeFontPt: CGFloat = min(lineFontPt, 11.4)
+                                    // P2 #12: Exact measurement-to-draw font parity for inline code, local path chips, and links!
+                                    let segFontPt = ChatVirtualizer.fontSizePt(for: seg.kind, baseSizePt: lineFontPt)
+                                    let isLocalLinkChip: Bool = {
+                                        if case .link(let url) = seg.kind {
+                                            return ChatVirtualizer.isLocalPathURL(url)
+                                        }
+                                        return false
+                                    }()
+                                    if seg.kind == .code || isLocalLinkChip {
                                         ctx.addSolidRect(
                                             x: sx, y: my + 0.5, w: seg.widthPt, h: max(15.0, lineH - 2.0),
                                             radius: 4.5, fill: inlineCodePillFill, border: .zero, borderWidth: 0,
                                             opacity: la, clipPx: threadClipPx
                                         )
+                                        let chipInk: SIMD4<Float> = card.replyIsError
+                                            ? mPal.badInk
+                                            : (isLocalLinkChip ? mPal.linkInk : mPal.primaryInk)
                                         ctx.drawLine(
                                             seg.text,
                                             x: sx + 4.0, y: my + 1.5,
-                                            role: .mono, sizePt: codeFontPt,
-                                            color: mPal.primaryInk, opacity: la, clipPx: threadClipPx
+                                            role: seg.role, sizePt: segFontPt,
+                                            color: chipInk, opacity: la, clipPx: threadClipPx
                                         )
                                     } else {
                                         let isLinkSegment: Bool = {
@@ -2908,7 +2918,7 @@ public enum ChatView {
                                         ctx.drawLine(
                                             seg.text,
                                             x: sx, y: my + 1.0,
-                                            role: seg.role, sizePt: lineFontPt,
+                                            role: seg.role, sizePt: segFontPt,
                                             color: segCol, opacity: la, clipPx: threadClipPx
                                         )
                                     }

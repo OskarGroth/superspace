@@ -493,6 +493,34 @@ public struct FailedInlineMentionDraft: Equatable, Sendable {
     }
 }
 
+/// Preserves the original idempotency `clientId` across auto-restore and explicit Restore actions
+/// so resubmitting the exact same draft reuses the same server deduplication key.
+public struct RestoredMentionClientId: Equatable, Sendable {
+    public let sessionId: String
+    public let rawInput: String
+    public let clientId: String
+
+    public init(sessionId: String, rawInput: String, clientId: String) {
+        self.sessionId = sessionId
+        self.rawInput = rawInput
+        self.clientId = clientId
+    }
+}
+
+/// Per-target optimistic dismissal key (`(sessionId, clientId, handleLowercased)`) so dismissing one
+/// handle in a dual-target `@Codex @Gemini` prompt cancels ONLY that target and persists across session switches.
+public struct PendingDismissMentionTargetKey: Hashable, Sendable {
+    public let sessionId: String
+    public let clientId: String
+    public let handleLowercased: String
+
+    public init(sessionId: String, clientId: String, handle: String) {
+        self.sessionId = sessionId
+        self.clientId = clientId
+        self.handleLowercased = handle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+}
+
 // MARK: - Response Envelopes & Mutation Results
 
 public struct InlineMentionsListResponseModel: Equatable, Sendable, Codable {
@@ -803,15 +831,23 @@ public extension SuperspaceClient {
                           self.originString == ctx.origin,
                           let s = self.state,
                           s.activeSessionId == trimmedSid else { return }
-                    let allowed = self.stateLock.withLock { () -> Bool in
+                    let (allowed, mutationInvalidated) = self.stateLock.withLock { () -> (Bool, Bool) in
                         guard self.hostSwitchGen == myHostGen,
-                              self.sessionSelectionGen == mySelectionGen,
-                              (self.mentionsMutationGenBySession[trimmedSid] ?? 0) == startMutationGen,
-                              myFetchGen >= (self.lastAppliedMentionsFetchGenBySession[trimmedSid] ?? 0) else {
-                            return false
+                              self.sessionSelectionGen == mySelectionGen else {
+                            return (false, false)
+                        }
+                        if (self.mentionsMutationGenBySession[trimmedSid] ?? 0) != startMutationGen {
+                            return (false, true)
+                        }
+                        guard myFetchGen >= (self.lastAppliedMentionsFetchGenBySession[trimmedSid] ?? 0) else {
+                            return (false, false)
                         }
                         self.lastAppliedMentionsFetchGenBySession[trimmedSid] = myFetchGen
-                        return true
+                        return (true, false)
+                    }
+                    if mutationInvalidated {
+                        self.scheduleDebouncedMentionsRefresh(forSessionId: trimmedSid)
+                        return
                     }
                     guard allowed else { return }
                     s.inlineMentionsLoading = false
@@ -848,15 +884,23 @@ public extension SuperspaceClient {
                       self.originString == ctx.origin,
                       let s = self.state,
                       s.activeSessionId == trimmedSid else { return }
-                let allowed = self.stateLock.withLock { () -> Bool in
+                let (allowed, mutationInvalidated) = self.stateLock.withLock { () -> (Bool, Bool) in
                     guard self.hostSwitchGen == myHostGen,
-                          self.sessionSelectionGen == mySelectionGen,
-                          (self.mentionsMutationGenBySession[trimmedSid] ?? 0) == startMutationGen,
-                          myFetchGen > (self.lastAppliedMentionsFetchGenBySession[trimmedSid] ?? 0) else {
-                        return false
+                          self.sessionSelectionGen == mySelectionGen else {
+                        return (false, false)
+                    }
+                    if (self.mentionsMutationGenBySession[trimmedSid] ?? 0) != startMutationGen {
+                        return (false, true)
+                    }
+                    guard myFetchGen > (self.lastAppliedMentionsFetchGenBySession[trimmedSid] ?? 0) else {
+                        return (false, false)
                     }
                     self.lastAppliedMentionsFetchGenBySession[trimmedSid] = myFetchGen
-                    return true
+                    return (true, false)
+                }
+                if mutationInvalidated {
+                    self.scheduleDebouncedMentionsRefresh(forSessionId: trimmedSid)
+                    return
                 }
                 guard allowed else { return }
                 s.inlineMentionsSupported = true
@@ -954,18 +998,53 @@ public extension SuperspaceClient {
                           self.originString == snap.context.origin,
                           let s = self.state else { return }
                     s.inlineMentionOptimisticByClientId.removeValue(forKey: clientId)
-                    let dismissedOptimistic = s.pendingDismissMentionClientIds.remove(clientId) != nil
-                    if dismissedOptimistic {
-                        for m in decoded.mentions {
-                            s.inlineMentionDismissedIds.insert(m.id)
-                            Task { [weak self] in
-                                _ = await self?.dismissInlineMention(sessionId: trimmedSid, mentionId: m.id, expectedHostGen: hostGen)
+                    for m in decoded.mentions {
+                        let targetKey = PendingDismissMentionTargetKey(
+                            sessionId: trimmedSid,
+                            clientId: clientId,
+                            handle: m.handle
+                        )
+                        if s.pendingDismissMentionTargets.remove(targetKey) != nil {
+                            if s.activeSessionId == trimmedSid {
+                                // Keep authoritative record intact so failed auto-dismiss rollback can restore it cleanly!
+                                s.upsertInlineMentionIfFresh(m)
+                                s.inlineMentionDismissedIds.insert(m.id)
+                                s.inlineMentionActionInFlightIds.insert(m.id)
                             }
-                        }
-                    } else if s.activeSessionId == trimmedSid {
-                        for m in decoded.mentions {
+                            Task { [weak self] in
+                                guard let self else { return }
+                                let dismissRes = await self.dismissInlineMention(
+                                    sessionId: trimmedSid,
+                                    mentionId: m.id,
+                                    expectedHostGen: hostGen
+                                )
+                                DispatchQueue.main.async { [weak self] in
+                                    guard let self,
+                                          self.currentHostSwitchGen == hostGen,
+                                          self.originString == snap.context.origin,
+                                          let state = self.state else { return }
+                                    state.inlineMentionActionInFlightIds.remove(m.id)
+                                    guard state.activeSessionId == trimmedSid else { return }
+                                    if dismissRes.ok {
+                                        state.inlineMentions.removeAll { $0.id == m.id }
+                                        state.inlineMentionErrorsById.removeValue(forKey: m.id)
+                                        state.inlineMentionNeedsResumeIds.remove(m.id)
+                                    } else {
+                                        // P2 #7: Roll back failed auto-dismiss, surface error, and reconcile with host!
+                                        state.inlineMentionDismissedIds.remove(m.id)
+                                        state.inlineMentionErrorsById[m.id] = dismissRes.message
+                                        Task { _ = await self.fetchInlineMentions(sessionId: trimmedSid) }
+                                    }
+                                    state.markDirty()
+                                }
+                            }
+                        } else if s.activeSessionId == trimmedSid {
                             s.upsertInlineMentionIfFresh(m)
                         }
+                    }
+                    // Clean up any leftover pending-dismiss keys for this `(trimmedSid, clientId)` pair
+                    s.pendingDismissMentionTargets = s.pendingDismissMentionTargets.filter {
+                        !($0.sessionId == trimmedSid && $0.clientId == clientId)
                     }
                     s.markDirty()
                 }
@@ -983,7 +1062,9 @@ public extension SuperspaceClient {
                       self.originString == snap.context.origin,
                       let s = self.state else { return }
                 s.inlineMentionOptimisticByClientId.removeValue(forKey: clientId)
-                s.pendingDismissMentionClientIds.remove(clientId)
+                s.pendingDismissMentionTargets = s.pendingDismissMentionTargets.filter {
+                    !($0.sessionId == trimmedSid && $0.clientId == clientId)
+                }
                 s.markDirty()
             }
             return InlineMentionCreateResult(ok: false, statusCode: code, message: errMsg)
@@ -994,7 +1075,9 @@ public extension SuperspaceClient {
                       self.originString == snap.context.origin,
                       let s = self.state else { return }
                 s.inlineMentionOptimisticByClientId.removeValue(forKey: clientId)
-                s.pendingDismissMentionClientIds.remove(clientId)
+                s.pendingDismissMentionTargets = s.pendingDismissMentionTargets.filter {
+                    !($0.sessionId == trimmedSid && $0.clientId == clientId)
+                }
                 s.markDirty()
             }
             return InlineMentionCreateResult(ok: false, message: "Couldn’t reach host to send inline mention.")

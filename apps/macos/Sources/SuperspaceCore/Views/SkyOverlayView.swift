@@ -2626,7 +2626,7 @@ public enum SkyOverlayView {
         isTouchLayout: Bool = false,
         workspaceAlpha: Float
     ) -> CGRect? {
-        guard workspaceAlpha > 0.2,
+        guard workspaceAlpha > 0.5,
               state.isMentionPopupEffectivelyVisible,
               let match = state.activeMentionAutocomplete,
               !match.candidates.isEmpty else {
@@ -2806,9 +2806,8 @@ public enum SkyOverlayView {
         isTouchLayout: Bool = false,
         workspaceAlpha: Float
     ) -> CGRect? {
-        guard workspaceAlpha > 0.2,
+        guard workspaceAlpha > 0.5,
               !state.isMentionPopupEffectivelyVisible,
-              state.pendingAttachments.isEmpty,
               !state.showOrbQuickMenu,
               !state.newSessionSheet.isOpen,
               !state.pairHostSheet.isOpen,
@@ -2893,14 +2892,22 @@ public enum SkyOverlayView {
 
         let parentBackend = InlineMentionHelper.backendDisplayName(state.exactActiveSession?.backend)
         let handlesLabel = parsed.targetHandlesLabel
+        let hasAttachmentsBlock = !state.pendingAttachments.isEmpty
+        let missingSessionMeta = (state.exactActiveSession == nil)
         let bypassLabel: String
         let statusLabel: String
-        if !state.inlineMentionsSupported && !state.mentionBypassActive {
+        if state.mentionBypassActive {
+            statusLabel = missingSessionMeta ? "Sending normally" : "Sending literally to \(parentBackend)"
+            bypassLabel = isCompactPhone ? "Use \(handlesLabel)" : "Use \(handlesLabel) inline"
+        } else if missingSessionMeta {
+            statusLabel = isCompactPhone ? "Loading session…" : "Loading session — wait or send normally"
+            bypassLabel = isCompactPhone ? "Send normally ×" : "Send normally instead ×"
+        } else if hasAttachmentsBlock {
+            statusLabel = isCompactPhone ? "No attachments in @mentions" : "Inline @mentions don’t support attachments"
+            bypassLabel = isCompactPhone ? "To \(parentBackend) ×" : "Send to \(parentBackend) instead ×"
+        } else if !state.inlineMentionsSupported {
             statusLabel = isCompactPhone ? "@mentions unavailable" : "Inline @mentions unavailable on this host"
             bypassLabel = isCompactPhone ? "To \(parentBackend) ×" : "Send to \(parentBackend) instead ×"
-        } else if state.mentionBypassActive {
-            statusLabel = "Sending literally to \(parentBackend)"
-            bypassLabel = isCompactPhone ? "Use \(handlesLabel)" : "Use \(handlesLabel) inline"
         } else {
             statusLabel = isCompactPhone
                 ? "Asking \(handlesLabel) · Inline"
@@ -2952,7 +2959,7 @@ public enum SkyOverlayView {
 
         // Left dot + status label
         var leftX = stripX + 12.0
-        if !state.mentionBypassActive, state.inlineMentionsSupported, let firstBackend = parsed.targets.first?.backend {
+        if !state.mentionBypassActive, !hasAttachmentsBlock, !missingSessionMeta, state.inlineMentionsSupported, let firstBackend = parsed.targets.first?.backend {
             let dotCol = InlineMentionVisualPalette.accentHairlineColor(for: firstBackend, status: "completed", light: light)
             let dotSz: Float = 5.0
             ctx.addSolidRect(

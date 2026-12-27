@@ -1667,6 +1667,7 @@ public final class WorkspaceController {
             hostDelegate?.syncTerminalLifecycle()
 
         case .approveRequest(let reqId, let remember, let mode, let revision, let ended):
+            guard !state.isApprovalTapGuardedByRecentMentionSelection() else { return }
             let liveReq = state.pendingRequests.first(where: { $0.requestId == reqId })
             let isEnded = ended || (liveReq?.ended ?? false)
             guard !isEnded else {
@@ -1724,6 +1725,7 @@ public final class WorkspaceController {
             }
 
         case .denyRequest(let reqId, let cancel, let revision, let ended):
+            guard !state.isApprovalTapGuardedByRecentMentionSelection() else { return }
             guard let sid = activeSessionId else { return }
             client?.answerRequest(
                 sessionId: sid,
@@ -1735,6 +1737,7 @@ public final class WorkspaceController {
             )
 
         case .selectQuestionOption(let reqId, let question, let option, let revision, let ended):
+            guard !state.isApprovalTapGuardedByRecentMentionSelection() else { return }
             if ended { return }
             guard let liveReq = state.pendingRequests.first(where: { $0.requestId == reqId }),
                   !liveReq.ended,
@@ -1744,6 +1747,7 @@ public final class WorkspaceController {
             state.selectQuestionOption(requestId: reqId, question: question, option: option)
 
         case .submitQuestionAnswers(let reqId, let revision, let ended):
+            guard !state.isApprovalTapGuardedByRecentMentionSelection() else { return }
             let isEnded = ended || (state.pendingRequests.first(where: { $0.requestId == reqId })?.ended ?? false)
             guard !isEnded else {
                 state.composerStatusNote = "Request ended — can only dismiss"
@@ -3785,21 +3789,41 @@ public final class WorkspaceController {
 
         case .retryFailedDraft:
             guard let sid = state.activeSessionId,
-                  let failed = state.failedMentionDraftBySession[sid],
+                  let failed = state.failedMentionDraftsBySession[sid]?.first,
                   let parsed = InlineMentionHelper.parseLeadingMentions(failed.rawInput) else { return }
-            state.failedMentionDraftBySession.removeValue(forKey: sid)
+            // P2 #9: Recheck exact-session eligibility & host capability before retrying!
+            guard state.exactActiveSessionEligibleForMentions else {
+                state.composerStatusNote = "Session is not eligible for inline @mentions"
+                state.composerStatusExpiry = state.elapsedTime + 3.2
+                state.markDirty()
+                return
+            }
+            guard state.inlineMentionsSupported else {
+                state.composerStatusNote = "Host does not support inline @mentions"
+                state.composerStatusExpiry = state.elapsedTime + 3.2
+                state.markDirty()
+                return
+            }
+            guard client != nil else { return }
+            state.removeFailedMentionDraft(sessionId: sid, clientId: failed.clientId)
             dispatchInlineMentionSubmission(sessionId: sid, parsed: parsed, clientId: failed.clientId, clearComposer: false)
 
         case .restoreFailedDraft:
             guard let sid = state.activeSessionId,
-                  let failed = state.failedMentionDraftBySession.removeValue(forKey: sid) else { return }
+                  let failed = state.popFirstFailedMentionDraft(for: sid) else { return }
             state.composerEditor.setText(failed.rawInput, selectEnd: true, recordUndo: true)
+            // P1 #3: Preserve original clientId so resubmitting the restored draft reuses the exact deduplication key!
+            state.restoredMentionClientId = RestoredMentionClientId(
+                sessionId: sid,
+                rawInput: failed.rawInput,
+                clientId: failed.clientId
+            )
             setFocus(.composer)
             state.markDirty()
 
         case .dismissFailedDraft:
             guard let sid = state.activeSessionId else { return }
-            state.failedMentionDraftBySession.removeValue(forKey: sid)
+            _ = state.popFirstFailedMentionDraft(for: sid)
             state.markDirty()
 
         case .openThread(let childSessionId):
@@ -3885,13 +3909,19 @@ public final class WorkspaceController {
             guard let sid = state.activeSessionId, !sid.isEmpty else { return }
             guard !state.inlineMentionActionInFlightIds.contains(mentionId) else { return }
 
-            // Optimistic placeholder that hasn't been confirmed by server yet: record clientId so when POST resolves
-            // we immediately auto-dismiss the server mention and never let it reappear.
+            // Optimistic placeholder that hasn't been confirmed by server yet: record per-target `(sessionId, clientId, handle)`
+            // so in a dual-target `@Codex @Gemini` prompt dismissing `@Codex` cancels ONLY `@Codex` and NEVER `@Gemini`!
             if mentionId.hasPrefix("optimistic-mention-") {
                 state.inlineMentionDismissedIds.insert(mentionId)
                 for (cid, list) in state.inlineMentionOptimisticByClientId {
-                    if list.contains(where: { $0.id == mentionId }) {
-                        state.pendingDismissMentionClientIds.insert(cid)
+                    if let target = list.first(where: { $0.id == mentionId }) {
+                        state.pendingDismissMentionTargets.insert(
+                            PendingDismissMentionTargetKey(
+                                sessionId: sid,
+                                clientId: cid,
+                                handle: target.handle
+                            )
+                        )
                     }
                     let filtered = list.filter { $0.id != mentionId }
                     if filtered.isEmpty {
@@ -3987,9 +4017,13 @@ public final class WorkspaceController {
         let fullText = state.composerEditor.text
         let afterEndIdx = state.composerEditor.stringIndex(forUTF16: range.upperBound)
         let alreadyHasTrailingSpace = afterEndIdx < fullText.endIndex && fullText[afterEndIdx] == " "
-        let insertion = alreadyHasTrailingSpace ? normalized : "\(normalized) "
-        let nsRange = NSRange(location: range.lowerBound, length: range.count)
-        state.composerEditor.insertText(insertion, replacementRangeUTF16: nsRange)
+        // P2 #13: When a space already follows the caret (e.g. `@co| question`), replace the existing space
+        // along with the token using `"\(normalized) "` so the caret advances strictly PAST the space and closes the popup!
+        let replaceLen = alreadyHasTrailingSpace ? (range.count + 1) : range.count
+        let nsRange = NSRange(location: range.lowerBound, length: replaceLen)
+        state.composerEditor.insertText("\(normalized) ", replacementRangeUTF16: nsRange)
+        // P0 #1: Record selection timestamp so a rapid double-click on a candidate row cannot fire an approval button beneath it.
+        state.lastMentionPopupSelectionUptime = ProcessInfo.processInfo.systemUptime
         state.mentionPopupDismissedForQuery = nil
         state.mentionPopupSelectedIndex = 0
         state.mentionPopupScrollY = 0
@@ -4008,28 +4042,55 @@ public final class WorkspaceController {
     }
 
     /// Routes composer submission to `POST /api/sessions/:id/mentions` when a valid leading `@Handle <question>`
-    /// is present and NOT bypassed. Returns `true` if handled as an inline mention (caller must NOT call `sendMessage`).
+    /// is present and NOT bypassed. Returns `true` if handled OR blocked with a deliberate notice (caller must NOT call `sendMessage`).
     @discardableResult
     public func trySubmitComposerAsInlineMention(fromVoice: Bool = false) -> Bool {
         guard !fromVoice else { return false }
-        guard state.pendingAttachments.isEmpty else { return false }
         guard !state.mentionBypassActive else { return false }
-        guard state.exactActiveSessionEligibleForMentions else { return false }
-        guard let sid = state.exactActiveSession?.id, !sid.isEmpty else { return false }
-        guard let parsed = state.activeLeadingMentionParse else { return false }
+        guard !state.isExactActiveSessionKnownIneligibleForMentions else { return false }
+        guard let parsed = InlineMentionHelper.parseLeadingMentions(state.composerEditor.text) else { return false }
 
-        // NEVER silently reroute an explicitly addressed `@Model` prompt into the parent session
-        // if the host doesn't support inline mentions — require explicit bypass toggle instead.
+        // P1 #4: NEVER silently reroute an explicitly addressed `@Model` prompt into the parent session
+        // when session metadata is temporarily missing, attachments are attached, or host lacks support!
+        guard let exactSess = state.exactActiveSession, !exactSess.id.isEmpty else {
+            state.composerStatusNote = "Loading session state — retry in a moment or click Send normally"
+            state.composerStatusExpiry = state.elapsedTime + 3.5
+            state.markDirty()
+            return true
+        }
+        let sid = exactSess.id
+        let parentName = InlineMentionHelper.backendDisplayName(exactSess.backend)
+
+        guard state.pendingAttachments.isEmpty else {
+            state.composerStatusNote = "Inline @mentions don’t support attachments — remove them or click Send to \(parentName) instead"
+            state.composerStatusExpiry = state.elapsedTime + 3.8
+            state.markDirty()
+            return true
+        }
+
         guard state.inlineMentionsSupported else {
-            let parentName = InlineMentionHelper.backendDisplayName(state.exactActiveSession?.backend)
             state.composerStatusNote = "Host doesn’t support @mentions — click Send to \(parentName) instead"
             state.composerStatusExpiry = state.elapsedTime + 3.5
             state.markDirty()
             return true
         }
-        guard client != nil else { return false }
+        guard client != nil else {
+            state.composerStatusNote = "Host disconnected — click Send to \(parentName) instead or reconnect"
+            state.composerStatusExpiry = state.elapsedTime + 3.5
+            state.markDirty()
+            return true
+        }
 
-        let clientId = "mention-\(UUID().uuidString)"
+        // P1 #3: Reuse original idempotency `clientId` when submitting an unchanged auto-restored or restored draft!
+        let clientId: String
+        if let restored = state.restoredMentionClientId,
+           restored.sessionId == sid,
+           restored.rawInput == parsed.rawInput {
+            clientId = restored.clientId
+        } else {
+            clientId = "mention-\(UUID().uuidString)"
+        }
+        state.restoredMentionClientId = nil
         dispatchInlineMentionSubmission(sessionId: sid, parsed: parsed, clientId: clientId, clearComposer: true)
         return true
     }
@@ -4066,7 +4127,8 @@ public final class WorkspaceController {
             )
         }
         state.inlineMentionOptimisticByClientId[clientId] = optimisticRecords
-        state.failedMentionDraftBySession.removeValue(forKey: sid)
+        // P2 #8: Remove ONLY this specific `clientId` from failed queue — never clobber unrelated failed drafts!
+        state.removeFailedMentionDraft(sessionId: sid, clientId: clientId)
         if clearComposer {
             // Preserve undo stack while clearing via `setText("", recordUndo: true)` so Cmd+Z works even mid-flight!
             state.composerEditor.setText("", selectEnd: true, recordUndo: true)
@@ -4094,19 +4156,25 @@ public final class WorkspaceController {
                       client.currentHostSwitchGen == pinnedHostGen else { return }
                 ctrl.state.inlineMentionOptimisticByClientId.removeValue(forKey: clientId)
                 if !res.ok {
-                    // Never lose the user's draft on 409 busy or transport failure, and scope errors strictly to `sid`!
+                    // Never lose the user's draft or idempotency `clientId` on 409 busy or transport failure,
+                    // and scope errors strictly to `sid`!
                     if ctrl.state.activeSessionId == sid
                         && ctrl.state.composerEditor.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         ctrl.state.composerEditor.setText(parsed.rawInput, selectEnd: true, recordUndo: true)
+                        ctrl.state.restoredMentionClientId = RestoredMentionClientId(
+                            sessionId: sid,
+                            rawInput: parsed.rawInput,
+                            clientId: clientId
+                        )
                         ctrl.state.composerStatusNote = res.message
                         ctrl.state.composerStatusExpiry = ctrl.state.elapsedTime + 3.8
                     } else {
-                        ctrl.state.failedMentionDraftBySession[sid] = FailedInlineMentionDraft(
+                        ctrl.state.enqueueFailedMentionDraft(FailedInlineMentionDraft(
                             clientId: clientId,
                             sessionId: sid,
                             rawInput: parsed.rawInput,
                             errorMessage: res.message
-                        )
+                        ))
                     }
                     ctrl.state.markDirty()
                 }

@@ -745,10 +745,16 @@ public enum SceneBuilder {
             ))
         }
         let usesTouchTargets = state.usesTouchTargets || isCompactPhone
-        let hasMentionWhisperOrRecovery = state.pendingAttachments.isEmpty
-            && !state.isMentionPopupEffectivelyVisible
+        let wantsMentionWhisperOrRecovery = !state.isMentionPopupEffectivelyVisible
             && (state.activeLeadingMentionParse != nil || state.activeFailedMentionDraft != nil)
-        let mentionWhisperReserveH: Float = hasMentionWhisperOrRecovery ? (usesTouchTargets ? 48.0 : 36.0) : 0.0
+        let whisperStripH: Float = usesTouchTargets ? 48.0 : 36.0
+        // P1 #6: On tight vertical viewports (e.g. 844x390 landscape iPhone + 162pt keyboard), approval safety
+        // always wins over the whisper hint — suppress whisper strip whenever clearance cannot fit both without overlap!
+        let hasPendingApproval = (state.pendingRequests.first != nil)
+        let clearanceForApprovalAndWhisper = Float(capsuleRect.minY) - pendingAttachmentStripH - whisperStripH
+        var suppressMentionWhisperForApproval = hasPendingApproval && wantsMentionWhisperOrRecovery && (clearanceForApprovalAndWhisper < 190.0)
+        let mentionWhisperReserveH: Float = (wantsMentionWhisperOrRecovery && !suppressMentionWhisperForApproval) ? whisperStripH : 0.0
+        let proposedWhisperTopY: Float = Float(capsuleRect.minY) - pendingAttachmentStripH - whisperStripH
         var approvalTopY = Float(capsuleRect.minY) - pendingAttachmentStripH - mentionWhisperReserveH
         var approvalCardRectPt: CGRect? = nil
         if let pendingReq = state.pendingRequests.first {
@@ -784,6 +790,13 @@ public enum SceneBuilder {
             )
             approvalTopY = approvalOut.topY
             approvalCardRectPt = approvalOut.cardRectPt
+            // Hard mathematical post-render safety invariant: if ApprovalCard clamped top at 44pt and still
+            // reached down into the proposed whisper strip, suppress the whisper strip completely!
+            if let cardRect = approvalCardRectPt,
+               wantsMentionWhisperOrRecovery,
+               cardRect.maxY > CGFloat(proposedWhisperTopY) - 2.0 {
+                suppressMentionWhisperForApproval = true
+            }
             if let cardRect = approvalCardRectPt {
                 ambientInteractiveRectsPt.append(cardRect.insetBy(dx: -10, dy: -10))
             } else if approvalTopY < prevTop {
@@ -1076,7 +1089,8 @@ public enum SceneBuilder {
         var mentionWhisperRectPt: CGRect? = nil
         state.mentionPopupRectPt = .zero
         state.mentionPopupMaxScrollY = 0
-        if !hideCompactSettingsCapsule && voiceWorkspaceReveal > 0.2 && !commandPalette.isOpen && !state.showOrbQuickMenu {
+        let mentionOverlayAlpha = workspaceAlpha * voiceWorkspaceReveal
+        if !hideCompactSettingsCapsule && mentionOverlayAlpha > 0.5 && !commandPalette.isOpen && !state.showOrbQuickMenu {
             if let mentionPopRect = SkyOverlayView.renderMentionAutocompletePopover(
                 ctx: ctx,
                 state: state,
@@ -1087,12 +1101,13 @@ public enum SceneBuilder {
                 safeTopPt: isCompactPhone ? compactStageTopPt : safeTopPt,
                 isCompactPhone: isCompactPhone,
                 isTouchLayout: usesTouchTargets,
-                workspaceAlpha: workspaceAlpha * voiceWorkspaceReveal
+                workspaceAlpha: mentionOverlayAlpha
             ) {
                 mentionPopupRectPt = mentionPopRect
                 state.mentionPopupRectPt = mentionPopRect
                 ambientInteractiveRectsPt.append(mentionPopRect.insetBy(dx: -6, dy: -6))
-            } else if let whisperRect = SkyOverlayView.renderMentionWhisperChip(
+            } else if !suppressMentionWhisperForApproval,
+                      let whisperRect = SkyOverlayView.renderMentionWhisperChip(
                 ctx: ctx,
                 state: state,
                 capsuleRect: capsuleRect,
@@ -1100,10 +1115,24 @@ public enum SceneBuilder {
                 windowW: W,
                 isCompactPhone: isCompactPhone,
                 isTouchLayout: usesTouchTargets,
-                workspaceAlpha: workspaceAlpha * voiceWorkspaceReveal
+                workspaceAlpha: mentionOverlayAlpha
             ) {
                 mentionWhisperRectPt = whisperRect
                 ambientInteractiveRectsPt.append(whisperRect.insetBy(dx: -4, dy: -4))
+            }
+        }
+        // P0 #1: Enforce strict pointer & AX occlusion — NEVER expose an approval button or approval AX text
+        // whose rect intersects the foreground mention autocomplete popup or whisper/recovery strip!
+        let occludingMentionRects = [mentionPopupRectPt, mentionWhisperRectPt].compactMap { $0 }.filter { !$0.isEmpty }
+        if !occludingMentionRects.isEmpty {
+            ctx.hitRegions.removeAll { region in
+                guard region.region == .approval else { return false }
+                let rect = region.effectiveClickableRectPt
+                return occludingMentionRects.contains(where: { $0.intersects(rect) })
+            }
+            ctx.axStaticTexts.removeAll { st in
+                guard st.region == .approval else { return false }
+                return occludingMentionRects.contains(where: { $0.intersects(st.rectPt) })
             }
         }
 

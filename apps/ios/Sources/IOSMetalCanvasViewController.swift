@@ -1002,6 +1002,7 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         switch target {
         case .none: return 0
         case .drawer: return state.sidebarScrollY
+        case .mentionPopup: return Double(state.mentionPopupScrollY)
         case .chat: return state.threadScrollY
         case .newSessionFolderList: return Double(state.newSessionSheet.folderScrollY)
         case .reviewForwardChecklist: return Double(state.reviewForwardScrollY)
@@ -1020,6 +1021,9 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         case .drawer:
             if let r = scene?.compactDrawerRectPt, !r.isEmpty { return r.height }
             return canvasView.bounds.height
+        case .mentionPopup:
+            if let r = scene?.mentionPopupRectPt, !r.isEmpty { return r.height }
+            return 220
         case .chat:
             if let r = scene?.chatThreadViewportRectPt, !r.isEmpty { return r.height }
             return canvasView.bounds.height
@@ -1660,8 +1664,12 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         guard !draft.isEmpty || !state.pendingAttachments.isEmpty else { return }
         if controller.trySubmitComposerAsInlineMention(fromVoice: false) {
             textInputBridge.syncFromCoreToTextView()
-            textInputBridge.blur()
-            controller.setFocus(.none)
+            // Only blur keyboard when the mention was actually dispatched (composer cleared);
+            // keep focus if blocked with a notice (e.g. attachments / loading metadata / unsupported host).
+            if state.composerEditor.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                textInputBridge.blur()
+                controller.setFocus(.none)
+            }
             impactLight.impactOccurred()
             state.markDirty()
             requestRender()

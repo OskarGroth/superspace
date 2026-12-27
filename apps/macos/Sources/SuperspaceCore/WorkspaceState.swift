@@ -4598,8 +4598,12 @@ public final class WorkspaceState: @unchecked Sendable {
     public var inlineMentionErrorsById: [String: String] = [:]
     public var inlineMentionNeedsResumeIds: Set<String> = []
     public var inlineMentionOptimisticByClientId: [String: [InlineMentionRecordModel]] = [:]
-    public var pendingDismissMentionClientIds: Set<String> = []
-    public var failedMentionDraftBySession: [String: FailedInlineMentionDraft] = [:]
+    public var pendingDismissMentionTargets: Set<PendingDismissMentionTargetKey> = []
+    public var failedMentionDraftsBySession: [String: [FailedInlineMentionDraft]] = [:]
+    public var restoredMentionClientId: RestoredMentionClientId? = nil
+    /// System uptime timestamp of the most recent mention autocomplete selection; enforces a 350ms
+    /// approval-button cooldown so double-clicking a candidate row can NEVER accidentally fire Allow/Deny underneath.
+    public var lastMentionPopupSelectionUptime: TimeInterval = 0
     public var lastAppliedMentionsFetchGen: UInt64 = 0
     public var mentionPopupDismissedForQuery: String? = nil
     public var mentionPopupSelectedIndex: Int = 0
@@ -4631,7 +4635,7 @@ public final class WorkspaceState: @unchecked Sendable {
             inlineMentionErrorsById.removeAll()
             inlineMentionNeedsResumeIds.removeAll()
             inlineMentionOptimisticByClientId.removeAll()
-            pendingDismissMentionClientIds.removeAll()
+            // NOTE (P2 #7): Keep `pendingDismissMentionTargets` intact across session switches — it is keyed by `(sessionId, clientId, handle)`.
             lastAppliedMentionsFetchGen = 0
         }
         mentionPopupDismissedForQuery = nil
@@ -4652,8 +4656,10 @@ public final class WorkspaceState: @unchecked Sendable {
         inlineMentionErrorsById.removeAll()
         inlineMentionNeedsResumeIds.removeAll()
         inlineMentionOptimisticByClientId.removeAll()
-        pendingDismissMentionClientIds.removeAll()
-        failedMentionDraftBySession.removeAll()
+        pendingDismissMentionTargets.removeAll()
+        failedMentionDraftsBySession.removeAll()
+        restoredMentionClientId = nil
+        lastMentionPopupSelectionUptime = 0
         lastAppliedMentionsFetchGen = 0
         mentionPopupDismissedForQuery = nil
         mentionPopupSelectedIndex = 0
@@ -4727,15 +4733,26 @@ public final class WorkspaceState: @unchecked Sendable {
         return activeMentionAutocomplete != nil
     }
 
+    /// True during the 350ms post-autocomplete-selection safety cooldown so a double-click on a candidate
+    /// row that closes the popup can NEVER accidentally activate an approval Allow/Deny button revealed beneath it.
+    public func isApprovalTapGuardedByRecentMentionSelection(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        guard lastMentionPopupSelectionUptime > 0 else { return false }
+        let elapsed = now - lastMentionPopupSelectionUptime
+        return elapsed >= 0 && elapsed < 0.35
+    }
+
     /// Canonical shared visibility predicate used by BOTH the renderer (`SceneBuilder`/`SkyOverlayView`)
-    /// AND `KeyEventRouter` so keyboard keys are NEVER intercepted when the popup is not rendered
-    /// (e.g. tucked ambient mode, `workspaceAlpha == 0`, open compact drawer, or sole Settings posture).
+    /// AND `KeyEventRouter` so keyboard keys are NEVER intercepted before the popup is visually rendered
+    /// (including mid-transition `spaceSummonSpring`, `voiceModeSpring`, `compactDrawerSpring`, or sole Settings posture).
     public var isMentionPopupEffectivelyVisible: Bool {
         guard isMentionPopupVisible else { return false }
-        if presentationMode == .osPlane && !isSummonedTarget {
+        if presentationMode == .osPlane && (!isSummonedTarget || spaceSummonSpring.position <= 0.5) {
             return false
         }
-        if isCompactPhoneLayout && compactDrawerOpen {
+        if voiceModeSpring.position >= 0.5 {
+            return false
+        }
+        if isCompactPhoneLayout && (compactDrawerOpen || compactDrawerSpring.position > 0.25) {
             return false
         }
         if companionSlots.count == 1 && companionSlots.first == .settings {
@@ -4744,18 +4761,69 @@ public final class WorkspaceState: @unchecked Sendable {
         return true
     }
 
-    /// Parsed leading `@Handle <question>` from the current composer draft when the exact active session is eligible.
-    /// Note: still parses when `!inlineMentionsSupported` so the whisper chip can warn rather than silently rerouting to parent!
+    /// True when the active session is known to be explicitly ineligible (`reviewOf != nil`, archived, or offline),
+    /// as opposed to temporarily missing session metadata while loading.
+    public var isExactActiveSessionKnownIneligibleForMentions: Bool {
+        guard let sid = activeSessionId, !sid.isEmpty else { return true }
+        if sid.hasPrefix("offline-") { return true }
+        guard let sess = exactActiveSession else { return false }
+        if let rev = sess.reviewOf?.trimmingCharacters(in: .whitespacesAndNewlines), !rev.isEmpty {
+            return true
+        }
+        if sess.status.lowercased() == "archived" {
+            return true
+        }
+        return false
+    }
+
+    /// Parsed leading `@Handle <question>` from the current composer draft whenever the session is NOT
+    /// known-ineligible (also parses when host is unsupported, attachments are pending, or metadata is still loading
+    /// so the whisper strip & submit path can warn and offer explicit bypass instead of silently rerouting to parent!).
     public var activeLeadingMentionParse: ParsedLeadingMentions? {
-        guard exactActiveSessionEligibleForMentions else { return nil }
+        guard !isExactActiveSessionKnownIneligibleForMentions else { return nil }
         guard !voiceModeActive, !desktopPilotActive else { return nil }
         return InlineMentionHelper.parseLeadingMentions(composerEditor.text)
     }
 
-    /// Active session's failed mention draft recovery banner (if any).
+    /// Active session's head failed mention draft recovery banner (FIFO queue per session — never clobbered by unrelated mentions).
     public var activeFailedMentionDraft: FailedInlineMentionDraft? {
         guard let sid = activeSessionId, !sid.isEmpty else { return nil }
-        return failedMentionDraftBySession[sid]
+        return failedMentionDraftsBySession[sid]?.first
+    }
+
+    public func enqueueFailedMentionDraft(_ draft: FailedInlineMentionDraft) {
+        var queue = failedMentionDraftsBySession[draft.sessionId] ?? []
+        if let existingIdx = queue.firstIndex(where: { $0.clientId == draft.clientId }) {
+            queue[existingIdx] = draft
+        } else {
+            queue.append(draft)
+            if queue.count > 6 {
+                queue.removeFirst(queue.count - 6)
+            }
+        }
+        failedMentionDraftsBySession[draft.sessionId] = queue
+    }
+
+    @discardableResult
+    public func popFirstFailedMentionDraft(for sessionId: String) -> FailedInlineMentionDraft? {
+        guard var queue = failedMentionDraftsBySession[sessionId], !queue.isEmpty else { return nil }
+        let first = queue.removeFirst()
+        if queue.isEmpty {
+            failedMentionDraftsBySession.removeValue(forKey: sessionId)
+        } else {
+            failedMentionDraftsBySession[sessionId] = queue
+        }
+        return first
+    }
+
+    public func removeFailedMentionDraft(sessionId: String, clientId: String) {
+        guard var queue = failedMentionDraftsBySession[sessionId] else { return }
+        queue.removeAll { $0.clientId == clientId }
+        if queue.isEmpty {
+            failedMentionDraftsBySession.removeValue(forKey: sessionId)
+        } else {
+            failedMentionDraftsBySession[sessionId] = queue
+        }
     }
 
     /// Non-dismissed inline mentions for the active session (combining server records with any
@@ -4771,8 +4839,13 @@ public final class WorkspaceState: @unchecked Sendable {
             combined.append(m)
         }
         for (cid, list) in inlineMentionOptimisticByClientId {
-            guard !pendingDismissMentionClientIds.contains(cid) else { continue }
             for m in list {
+                let targetKey = PendingDismissMentionTargetKey(
+                    sessionId: activeSid,
+                    clientId: cid,
+                    handle: m.handle
+                )
+                guard !pendingDismissMentionTargets.contains(targetKey) else { continue }
                 guard !m.isDismissed, !inlineMentionDismissedIds.contains(m.id) else { continue }
                 if !m.parentSessionId.isEmpty && m.parentSessionId != activeSid { continue }
                 if !seenIds.contains(m.id) {

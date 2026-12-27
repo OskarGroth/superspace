@@ -850,13 +850,14 @@ final class InlineMentionsTests: XCTestCase {
         client._activeSessionId = "sess-a"
         let controller = WorkspaceController(state: state, client: client)
 
-        // P1 #4: Missing exact session metadata fails closed even though `sessions.first` is eligible!
+        // P1 #4: Missing exact session metadata fails closed for eligibility/autocomplete AND blocks silent reroute to parent!
         state.activeSessionId = "sess-unloaded-review-child"
         XCTAssertFalse(state.exactActiveSessionEligibleForMentions, "Missing exact session record must fail closed")
         state.focusTarget = .composer
         state.composerEditor.reset(text: "@Codex check")
-        XCTAssertNil(state.activeLeadingMentionParse)
-        XCTAssertFalse(controller.trySubmitComposerAsInlineMention())
+        XCTAssertNil(state.activeMentionAutocomplete, "Missing exact session metadata must suppress autocomplete")
+        XCTAssertTrue(controller.trySubmitComposerAsInlineMention(), "Explicit @Model with missing metadata must block instead of silently rerouting to parent")
+        XCTAssertEqual(state.composerEditor.text, "@Codex check", "Blocked submission must preserve user draft")
 
         // Restore valid active session `sess-a`
         state.activeSessionId = "sess-a"
@@ -893,7 +894,7 @@ final class InlineMentionsTests: XCTestCase {
         state.composerStatusNote = nil
         try await Task.sleep(nanoseconds: 250_000_000)
         XCTAssertNil(state.composerStatusNote, "Error from sess-a must NEVER leak onto sess-b")
-        XCTAssertNotNil(state.failedMentionDraftBySession["sess-a"])
+        XCTAssertNotNil(state.failedMentionDraftsBySession["sess-a"]?.first)
         state.activeSessionId = "sess-a"
         controller.handle(action: .inlineMentionAction(.retryFailedDraft))
         try await Task.sleep(nanoseconds: 180_000_000)
@@ -1065,6 +1066,371 @@ final class InlineMentionsTests: XCTestCase {
         voState.upsertInlineMentionIfFresh(doneM)
         XCTAssertEqual(announcements.count, 1)
         XCTAssertTrue(announcements[0].contains("@Codex"))
+    }
+
+    // MARK: - 5B. Pass-2 Codex Astra Review Regressions (P0 #1, P1 #3-#6, P2 #7-#13)
+
+    func testPass2P0ApprovalOcclusionAXCooldownAndTightLandscapeViewport() async throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let selection = NativeTextSelectionController()
+        let virtualizer = ChatVirtualizer()
+        let imageCache = ChatImageTextureCache(device: device)
+        let ctx = RenderContext(atlas: atlas, selection: selection)
+
+        // P0 #1a: When autocomplete popup overlaps an active approval card, NO approval hit region or approval
+        // AX static text may intersect `mentionPopupRectPt`, and pointer hit-testing inside the popup NEVER resolves approval!
+        let popState = makePopulatedVisualState(lightMode: false, composerMode: .autocompletePopup)
+        popState.pendingRequests = [
+            PendingRequestModel(
+                requestId: "req-occlude-1",
+                kind: "permission",
+                toolName: "Bash",
+                description: "Run migration script",
+                revision: "1",
+                inputSummary: "npm run migrate"
+            )
+        ]
+        let popScene = SceneBuilder.build(
+            ctx: ctx,
+            state: popState,
+            chatVirtualizer: virtualizer,
+            commandPalette: CommandPaletteController(),
+            webProvider: StubWebProvider(),
+            terminalProvider: StubTerminalProvider(),
+            imageCache: imageCache,
+            isRemoteTerminalConnected: false,
+            remoteTerminalStatusLabel: nil,
+            windowW: 1180,
+            windowH: 840,
+            scale: 2.0,
+            useNativeOverlayComposer: false,
+            onRequestSessionImage: nil
+        )
+        let popRect = try XCTUnwrap(popScene.mentionPopupRectPt, "Autocomplete popup must render")
+        for hit in popScene.hitRegions where hit.region == .approval {
+            XCTAssertFalse(
+                popRect.intersects(hit.effectiveClickableRectPt),
+                "Occluded approval hit region must be stripped from both pointer and AX hit-testing!"
+            )
+        }
+        for st in popScene.accessibilitySnapshot.staticTexts where st.region == .approval {
+            XCTAssertFalse(
+                popRect.intersects(st.rectPt),
+                "Occluded approval AX static text must not bleed through foreground mention popover!"
+            )
+        }
+        let samplePoints = [
+            CGPoint(x: popRect.midX, y: popRect.midY),
+            CGPoint(x: popRect.minX + 3, y: popRect.maxY - 3),
+            CGPoint(x: popRect.maxX - 3, y: popRect.minY + 3)
+        ]
+        for pt in samplePoints {
+            if let top = popScene.topHitRegion(at: pt) {
+                if case .approveRequest = top.action { XCTFail("Popup must never pass through to approveRequest") }
+                if case .denyRequest = top.action { XCTFail("Popup must never pass through to denyRequest") }
+            }
+        }
+
+        // P0 #1b: 350ms post-autocomplete-selection approval cooldown prevents double-click Allow/Deny hazard!
+        let server = try LoopbackHTTPStubServer()
+        defer { server.stop() }
+        let baseURL = URL(string: "http://127.0.0.1:\(server.port)")!
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("ss-mentions-p0-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        var approvalPosts = 0
+        server.setHandler { method, path, _ in
+            if method == "POST" && path.contains("/requests/") {
+                approvalPosts += 1
+                return (200, Data("{\"ok\":true}".utf8))
+            }
+            return (200, Data("{\"mentions\":[]}".utf8))
+        }
+        let coolState = WorkspaceState(hostURL: baseURL, demoMode: false)
+        coolState.sessions = [Self.makeSession(id: "sess-cool", title: "Main", backend: "claude", status: "idle", cwd: "/repo")]
+        coolState.activeSessionId = "sess-cool"
+        coolState.pendingRequests = [
+            PendingRequestModel(requestId: "req-dbl", kind: "permission", toolName: "Bash", description: "Deploy", revision: "1")
+        ]
+        let coolClient = try SuperspaceClient(baseURL: baseURL, stateDir: tmpDir.path, state: coolState, offlineOnly: false)
+        let coolCtrl = WorkspaceController(state: coolState, client: coolClient)
+        coolCtrl.setFocus(.composer)
+        coolState.composerEditor.setText("@co", selectEnd: true, recordUndo: false)
+        XCTAssertTrue(coolCtrl.applyMentionAutocompleteSelection(handle: "@Codex"))
+        XCTAssertTrue(coolState.isApprovalTapGuardedByRecentMentionSelection(), "Cooldown must be active immediately after selection")
+        coolCtrl.handle(action: .approveRequest(requestId: "req-dbl", remember: nil, mode: nil, revision: "1", ended: false))
+        coolCtrl.handle(action: .denyRequest(requestId: "req-dbl", cancel: false, revision: "1", ended: false))
+        try await Task.sleep(nanoseconds: 120_000_000)
+        XCTAssertEqual(approvalPosts, 0, "Immediate double-click after autocomplete selection MUST NOT fire approval/deny!")
+        // Advance past 350ms cooldown -> approval proceeds normally
+        coolState.lastMentionPopupSelectionUptime = ProcessInfo.processInfo.systemUptime - 0.45
+        XCTAssertFalse(coolState.isApprovalTapGuardedByRecentMentionSelection())
+        coolCtrl.handle(action: .approveRequest(requestId: "req-dbl", remember: nil, mode: nil, revision: "1", ended: false))
+        try await Task.sleep(nanoseconds: 140_000_000)
+        XCTAssertEqual(approvalPosts, 1, "Approval must work normally once cooldown elapses")
+
+        // P1 #6: Tight 844x390 landscape iPhone with 162pt keyboard + pending approval suppresses whisper strip -> ZERO overlap!
+        let tightState = makePopulatedVisualState(lightMode: false, composerMode: .whisperChip)
+        tightState.isTouchInteraction = true
+        tightState.supportsLocalDesktopPreviews = false
+        tightState.keyboardHeightPt = 162.0
+        tightState.pendingRequests = [
+            PendingRequestModel(
+                requestId: "req-tight-1",
+                kind: "permission",
+                toolName: "Bash",
+                description: "Run swift test on tight landscape viewport",
+                revision: "1",
+                inputSummary: "swift test"
+            )
+        ]
+        let tightScene = SceneBuilder.build(
+            ctx: ctx,
+            state: tightState,
+            chatVirtualizer: virtualizer,
+            commandPalette: CommandPaletteController(),
+            webProvider: StubWebProvider(),
+            terminalProvider: StubTerminalProvider(),
+            imageCache: imageCache,
+            isRemoteTerminalConnected: false,
+            remoteTerminalStatusLabel: nil,
+            windowW: 844,
+            windowH: 390,
+            scale: 2.0,
+            useNativeOverlayComposer: false,
+            onRequestSessionImage: nil
+        )
+        XCTAssertNotNil(tightScene.approvalCardRectPt, "Approval card must stay visible on tight 844x390 landscape + keyboard")
+        XCTAssertNil(tightScene.mentionWhisperRectPt, "Whisper strip must be suppressed when tight landscape clearance cannot fit both without overlap!")
+    }
+
+    func testPass2P1ClientIdReuseAttachmentBlockPerTargetDismissAndP2Invariants() async throws {
+        let server = try LoopbackHTTPStubServer()
+        defer { server.stop() }
+        let baseURL = URL(string: "http://127.0.0.1:\(server.port)")!
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("ss-mentions-p2-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let state = WorkspaceState(hostURL: baseURL, demoMode: false)
+        state.sessions = [
+            Self.makeSession(id: "sess-a", title: "Session A", backend: "claude", status: "idle", cwd: "/repo"),
+            Self.makeSession(id: "sess-b", title: "Session B", backend: "claude", status: "idle", cwd: "/repo")
+        ]
+        state.activeSessionId = "sess-a"
+        let client = try SuperspaceClient(baseURL: baseURL, stateDir: tmpDir.path, state: state, offlineOnly: false)
+        client._activeSessionId = "sess-a"
+        let controller = WorkspaceController(state: state, client: client)
+
+        // P1 #3a: Auto-restore on failure + resubmit reuses the EXACT same `clientId`!
+        var autoRestoreClientIds: [String] = []
+        server.setHandler { method, path, body in
+            if method == "POST" && path == "/api/sessions/sess-a/mentions" {
+                if let cid = body["clientId"] as? String { autoRestoreClientIds.append(cid) }
+                if autoRestoreClientIds.count == 1 {
+                    return (409, Data("{\"error\":\"Busy turn\"}".utf8))
+                }
+                return (200, Data("{\"mentions\":[{\"id\":\"m-ar-1\",\"parentSessionId\":\"sess-a\",\"childSessionId\":\"c-ar\",\"handle\":\"@Codex\",\"backend\":\"codex\",\"prompt\":\"check lock\",\"rawInput\":\"@Codex check lock\",\"status\":\"running\",\"createdAt\":1000,\"updatedAt\":1000}]}".utf8))
+            }
+            return (200, Data("{\"mentions\":[]}".utf8))
+        }
+        state.composerEditor.setText("@Codex check lock", selectEnd: true, recordUndo: false)
+        XCTAssertTrue(controller.trySubmitComposerAsInlineMention())
+        try await Task.sleep(nanoseconds: 180_000_000)
+        XCTAssertEqual(state.composerEditor.text, "@Codex check lock", "Draft must auto-restore")
+        XCTAssertTrue(controller.trySubmitComposerAsInlineMention())
+        try await Task.sleep(nanoseconds: 180_000_000)
+        XCTAssertEqual(autoRestoreClientIds.count, 2)
+        XCTAssertEqual(autoRestoreClientIds[0], autoRestoreClientIds[1], "Auto-restore + resubmit MUST reuse identical clientId")
+
+        // P1 #3b: Explicit Restore + resubmit ALSO reuses the EXACT same `clientId`!
+        var explicitRestoreClientIds: [String] = []
+        server.setHandler { method, path, body in
+            if method == "POST" && path == "/api/sessions/sess-a/mentions" {
+                if let cid = body["clientId"] as? String { explicitRestoreClientIds.append(cid) }
+                if explicitRestoreClientIds.count == 1 {
+                    Thread.sleep(forTimeInterval: 0.1)
+                    return (500, Data("{\"error\":\"Temporary outage\"}".utf8))
+                }
+                return (200, Data("{\"mentions\":[{\"id\":\"m-er-1\",\"parentSessionId\":\"sess-a\",\"childSessionId\":\"c-er\",\"handle\":\"@Codex\",\"backend\":\"codex\",\"prompt\":\"check cache\",\"rawInput\":\"@Codex check cache\",\"status\":\"running\",\"createdAt\":2000,\"updatedAt\":2000}]}".utf8))
+            }
+            return (200, Data("{\"mentions\":[]}".utf8))
+        }
+        state.composerEditor.setText("@Codex check cache", selectEnd: true, recordUndo: false)
+        XCTAssertTrue(controller.trySubmitComposerAsInlineMention())
+        // User starts typing something else while first POST fails -> lands in failed draft queue
+        state.composerEditor.setText("typing something else", selectEnd: true, recordUndo: false)
+        try await Task.sleep(nanoseconds: 220_000_000)
+        XCTAssertEqual(state.activeFailedMentionDraft?.rawInput, "@Codex check cache")
+        // P2 #8: Sending an unrelated mention MUST NOT clobber the queued failed draft!
+        state.composerEditor.setText("@Gemini quick check", selectEnd: true, recordUndo: false)
+        XCTAssertTrue(controller.trySubmitComposerAsInlineMention())
+        try await Task.sleep(nanoseconds: 160_000_000)
+        XCTAssertEqual(state.activeFailedMentionDraft?.rawInput, "@Codex check cache", "Unrelated mention must NOT clobber queued failed draft")
+        // Now click Restore and resubmit -> MUST reuse original clientId from explicitRestoreClientIds[0]!
+        controller.handle(action: .inlineMentionAction(.restoreFailedDraft))
+        XCTAssertEqual(state.composerEditor.text, "@Codex check cache")
+        XCTAssertTrue(controller.trySubmitComposerAsInlineMention())
+        try await Task.sleep(nanoseconds: 180_000_000)
+        XCTAssertEqual(explicitRestoreClientIds.count, 3)
+        XCTAssertEqual(explicitRestoreClientIds[0], explicitRestoreClientIds[2], "Explicit Restore + resubmit MUST reuse identical clientId")
+
+        // P1 #4: Explicit `@Codex check` with pending attachments OR missing session metadata MUST block (return true), NEVER fall through!
+        state.composerEditor.setText("@Codex inspect screenshot", selectEnd: true, recordUndo: false)
+        state.pendingAttachments = [
+            PendingAttachment(
+                name: "screen.png",
+                mimeType: "image/png",
+                rawData: Data([0x89, 0x50]),
+                base64Data: "iVA=",
+                byteSize: 2,
+                pixelWidth: 10,
+                pixelHeight: 10,
+                isImage: true
+            )
+        ]
+        XCTAssertTrue(controller.trySubmitComposerAsInlineMention(), "Pending attachments with explicit @Model must block, never silently reroute to parent")
+        XCTAssertEqual(state.composerEditor.text, "@Codex inspect screenshot", "Blocked submission must keep draft intact")
+        XCTAssertTrue(state.composerStatusNote?.contains("attachments") == true)
+        // Explicit bypass lets it send normally
+        controller.handle(action: .inlineMentionAction(.toggleBypass))
+        XCTAssertFalse(controller.trySubmitComposerAsInlineMention(), "Explicit bypass toggle allows normal parent send")
+        state.mentionBypassActive = false
+        state.pendingAttachments = []
+
+        // Missing exact session metadata also blocks instead of silently rerouting!
+        state.activeSessionId = "sess-loading-unknown"
+        state.composerEditor.setText("@Codex audit diff", selectEnd: true, recordUndo: false)
+        XCTAssertTrue(controller.trySubmitComposerAsInlineMention(), "Missing session metadata with explicit @Model must block, never silently reroute")
+        XCTAssertEqual(state.composerEditor.text, "@Codex audit diff")
+
+        // P2 #9: Retry rechecks exact-session eligibility (blocked when session is missing or reviewOf)!
+        state.enqueueFailedMentionDraft(FailedInlineMentionDraft(
+            clientId: "cid-inelig",
+            sessionId: "sess-loading-unknown",
+            rawInput: "@Codex retry test",
+            errorMessage: "Temp fail"
+        ))
+        controller.handle(action: .inlineMentionAction(.retryFailedDraft))
+        XCTAssertEqual(state.activeFailedMentionDraft?.clientId, "cid-inelig", "Retry on ineligible session must NOT dispatch or discard draft")
+
+        // P1 #5 & P2 #7: Multi-target `@Codex @Gemini`: dismissing optimistic `@Codex` cancels ONLY `@Codex` (survives session switch + rolls back on dismiss failure)!
+        state.activeSessionId = "sess-a"
+        client._activeSessionId = "sess-a"
+        state.inlineMentions = []
+        state.inlineMentionDismissedIds.removeAll()
+        var dismissedServerIds: [String] = []
+        var autoDismissReconcileGets = 0
+        server.setHandler { method, path, _ in
+            if method == "POST" && path == "/api/sessions/sess-a/mentions" {
+                Thread.sleep(forTimeInterval: 0.14)
+                return (200, Data("""
+                {"mentions":[
+                  {"id":"m-dual-codex","parentSessionId":"sess-a","childSessionId":"c-dc","handle":"@Codex","backend":"codex","prompt":"compare","rawInput":"@Codex @Gemini compare","status":"running","createdAt":3000,"updatedAt":3000},
+                  {"id":"m-dual-gemini","parentSessionId":"sess-a","childSessionId":"c-dg","handle":"@Gemini","backend":"antigravity","prompt":"compare","rawInput":"@Codex @Gemini compare","status":"running","createdAt":3001,"updatedAt":3001}
+                ]}
+                """.utf8))
+            }
+            if method == "POST" && path == "/api/sessions/sess-a/mentions/m-dual-codex/dismiss" {
+                dismissedServerIds.append("m-dual-codex")
+                return (500, Data("{\"error\":\"Auto-dismiss failed\"}".utf8))
+            }
+            if method == "POST" && path == "/api/sessions/sess-a/mentions/m-dual-gemini/dismiss" {
+                dismissedServerIds.append("m-dual-gemini")
+                return (200, Data("{\"mention\":{\"id\":\"m-dual-gemini\",\"status\":\"dismissed\"}}".utf8))
+            }
+            if method == "GET" && path.hasPrefix("/api/sessions/sess-a/mentions") {
+                autoDismissReconcileGets += 1
+                return (200, Data("""
+                {"mentions":[
+                  {"id":"m-dual-codex","parentSessionId":"sess-a","childSessionId":"c-dc","handle":"@Codex","backend":"codex","prompt":"compare","rawInput":"@Codex @Gemini compare","status":"running","createdAt":3000,"updatedAt":3000},
+                  {"id":"m-dual-gemini","parentSessionId":"sess-a","childSessionId":"c-dg","handle":"@Gemini","backend":"antigravity","prompt":"compare","rawInput":"@Codex @Gemini compare","status":"running","createdAt":3001,"updatedAt":3001}
+                ]}
+                """.utf8))
+            }
+            return (200, Data("{\"mentions\":[]}".utf8))
+        }
+        state.composerEditor.setText("@Codex @Gemini compare", selectEnd: true, recordUndo: false)
+        XCTAssertTrue(controller.trySubmitComposerAsInlineMention())
+        let optCodex = try XCTUnwrap(state.visibleInlineMentions.first(where: { $0.handle == "@Codex" }))
+        let optGemini = try XCTUnwrap(state.visibleInlineMentions.first(where: { $0.handle == "@Gemini" }))
+        // Dismiss ONLY @Codex while in-flight
+        controller.handle(action: .inlineMentionAction(.dismiss(mentionId: optCodex.id)))
+        XCTAssertFalse(state.visibleInlineMentions.contains(where: { $0.id == optCodex.id }))
+        XCTAssertTrue(state.visibleInlineMentions.contains(where: { $0.id == optGemini.id }), "@Gemini sibling MUST stay visible!")
+        // Wait for POST create -> auto-dismiss of m-dual-codex (which returns 500) -> rollback + reconciliation GET!
+        try await Task.sleep(nanoseconds: 340_000_000)
+        XCTAssertEqual(dismissedServerIds, ["m-dual-codex"], "ONLY @Codex must be auto-dismissed, NEVER @Gemini!")
+        XCTAssertTrue(state.visibleInlineMentions.contains(where: { $0.id == "m-dual-gemini" }), "@Gemini must survive intact")
+        XCTAssertTrue(state.visibleInlineMentions.contains(where: { $0.id == "m-dual-codex" }), "Failed auto-dismiss must roll back @Codex so it isn't silently lost")
+        XCTAssertEqual(state.inlineMentionErrorsById["m-dual-codex"], "Auto-dismiss failed")
+        XCTAssertGreaterThanOrEqual(autoDismissReconcileGets, 1, "Failed auto-dismiss must schedule reconciliation GET")
+
+        // P2 #10: Mutation-invalidated GET schedules one trailing reconciliation GET!
+        var mutGetCount = 0
+        server.setHandler { method, path, _ in
+            if method == "GET" && path.hasPrefix("/api/sessions/sess-a/mentions") {
+                mutGetCount += 1
+                if mutGetCount == 1 {
+                    Thread.sleep(forTimeInterval: 0.14)
+                    return (200, Data("{\"mentions\":[]}".utf8))
+                }
+                return (200, Data("""
+                {"mentions":[{"id":"m-trail-ok","parentSessionId":"sess-a","childSessionId":"c-t","handle":"@Opus","backend":"claude","prompt":"trail","rawInput":"@Opus trail","status":"completed","replyText":"Trailing GET reconciled.","createdAt":4000,"updatedAt":4001}]}
+                """.utf8))
+            }
+            if method == "POST" && path == "/api/sessions/sess-a/mentions" {
+                return (200, Data("""
+                {"mentions":[{"id":"m-trail-ok","parentSessionId":"sess-a","childSessionId":"c-t","handle":"@Opus","backend":"claude","prompt":"trail","rawInput":"@Opus trail","status":"running","createdAt":4000,"updatedAt":4000}]}
+                """.utf8))
+            }
+            return (200, Data("{\"mentions\":[]}".utf8))
+        }
+        async let oldGet = client.fetchInlineMentions(sessionId: "sess-a")
+        try await Task.sleep(nanoseconds: 30_000_000)
+        _ = await client.createInlineMention(sessionId: "sess-a", text: "@Opus trail", clientId: "cid-trail")
+        _ = await oldGet
+        try await Task.sleep(nanoseconds: 280_000_000)
+        XCTAssertGreaterThanOrEqual(mutGetCount, 2, "Mutation-invalidated GET must trigger trailing reconciliation GET")
+        XCTAssertEqual(state.visibleInlineMentions.first(where: { $0.id == "m-trail-ok" })?.replyText, "Trailing GET reconciled.")
+
+        // P2 #11: Mid-transition `spaceSummonSpring.position = 0.3` suppresses popup visibility & key interception!
+        let transState = WorkspaceState(hostURL: Self.testHostURL, demoMode: false)
+        transState.sessions = [Self.makeSession(id: "sess-t", title: "Main", backend: "claude", status: "idle", cwd: "/repo")]
+        transState.activeSessionId = "sess-t"
+        transState.presentationMode = .osPlane
+        transState.spaceSummonSpring.snap(to: 0.3)
+        transState.spaceSummonSpring.target = 1.0
+        let transCtrl = WorkspaceController(state: transState)
+        transCtrl.setFocus(.composer)
+        transState.composerEditor.setText("@c", selectEnd: true, recordUndo: false)
+        XCTAssertFalse(transState.isMentionPopupEffectivelyVisible, "Popup must stay effectively invisible while spaceSummonSpring <= 0.5")
+        _ = KeyEventRouter.route(event: KeyEvent(keyCode: KeyEventRouter.keyDown), controller: transCtrl, scene: nil)
+        XCTAssertEqual(transState.mentionPopupSelectedIndex, 0, "KeyEventRouter must NOT intercept keys while popup is mid-fade")
+
+        // P2 #12: Inline code & local path link font size parity matches ChatVirtualizer.fontSizePt
+        XCTAssertEqual(ChatVirtualizer.fontSizePt(for: .code, baseSizePt: 12.8), ChatVirtualizer.inlineCodeFontSizePt)
+        XCTAssertEqual(ChatVirtualizer.fontSizePt(for: .link(url: "/Users/oskar/repo/auth.ts"), baseSizePt: 12.8), ChatVirtualizer.inlineCodeFontSizePt)
+        XCTAssertEqual(ChatVirtualizer.fontSizePt(for: .link(url: "https://example.com"), baseSizePt: 12.8), 12.8)
+
+        // P2 #13: Accepting `@Codex` in `@co| question` (existing trailing space) advances caret PAST the space and closes popup!
+        let spaceState = WorkspaceState(hostURL: Self.testHostURL, demoMode: false)
+        spaceState.sessions = [Self.makeSession(id: "sess-sp", title: "Main", backend: "claude", status: "idle", cwd: "/repo")]
+        spaceState.activeSessionId = "sess-sp"
+        let spaceCtrl = WorkspaceController(state: spaceState)
+        spaceCtrl.setFocus(.composer)
+        spaceState.composerEditor.setText("@co question", selectEnd: false, recordUndo: false)
+        spaceState.composerEditor.setSelection(utf16Range: 3..<3)
+        XCTAssertTrue(spaceState.isMentionPopupVisible)
+        XCTAssertTrue(spaceCtrl.acceptSelectedMentionAutocomplete())
+        XCTAssertEqual(spaceState.composerEditor.text, "@Codex question")
+        XCTAssertEqual(spaceState.composerEditor.caretUTF16, 7, "Caret must advance PAST the existing trailing space")
+        XCTAssertFalse(spaceState.isMentionPopupVisible, "Autocomplete popup must close after accepting when space already followed caret")
     }
 
     func testIPhoneTouchTargetsAt390x844() throws {
