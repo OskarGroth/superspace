@@ -28,14 +28,14 @@ open(hash_out, "w", encoding="utf-8").write(f"{h:#018x}\n")
 print(f"Extracted {len(msl)} bytes of MSL (FNV-1a={h:#018x})")
 PY
 
-# 1. macOS (arm64 / macOS 14+)
-xcrun -sdk macosx metal -std=metal3.1 -mmacosx-version-min=14.0 -O2 -ffast-math -c "$TMP_DIR/Superspace.metal" -o "$TMP_DIR/Superspace_mac.air"
+# 1. macOS (arm64 / macOS 14+) — IEEE-safe math (-fno-fast-math so NaN/Inf guards remain valid)
+xcrun -sdk macosx metal -std=metal3.1 -mmacosx-version-min=14.0 -O2 -fno-fast-math -c "$TMP_DIR/Superspace.metal" -o "$TMP_DIR/Superspace_mac.air"
 xcrun -sdk macosx metallib "$TMP_DIR/Superspace_mac.air" -o "$TMP_DIR/Superspace_mac.metallib"
 
 # 2. iOS Device (arm64 / iOS 17+)
 IOS_DEV_LIB=""
 if xcrun --sdk iphoneos --show-sdk-path >/dev/null 2>&1; then
-    xcrun -sdk iphoneos metal -std=metal3.1 -mios-version-min=17.0 -O2 -ffast-math -c "$TMP_DIR/Superspace.metal" -o "$TMP_DIR/Superspace_ios.air"
+    xcrun -sdk iphoneos metal -std=metal3.1 -mios-version-min=17.0 -O2 -fno-fast-math -c "$TMP_DIR/Superspace.metal" -o "$TMP_DIR/Superspace_ios.air"
     xcrun -sdk iphoneos metallib "$TMP_DIR/Superspace_ios.air" -o "$TMP_DIR/Superspace_ios.metallib"
     IOS_DEV_LIB="$TMP_DIR/Superspace_ios.metallib"
 fi
@@ -43,7 +43,7 @@ fi
 # 3. iOS Simulator (arm64 / iOS 17+ Simulator)
 IOS_SIM_LIB=""
 if xcrun --sdk iphonesimulator --show-sdk-path >/dev/null 2>&1; then
-    xcrun -sdk iphonesimulator metal -std=metal3.1 -mios-simulator-version-min=17.0 -O2 -ffast-math -c "$TMP_DIR/Superspace.metal" -o "$TMP_DIR/Superspace_sim.air"
+    xcrun -sdk iphonesimulator metal -std=metal3.1 -mios-simulator-version-min=17.0 -O2 -fno-fast-math -c "$TMP_DIR/Superspace.metal" -o "$TMP_DIR/Superspace_sim.air"
     xcrun -sdk iphonesimulator metallib "$TMP_DIR/Superspace_sim.air" -o "$TMP_DIR/Superspace_sim.metallib"
     IOS_SIM_LIB="$TMP_DIR/Superspace_sim.metallib"
 fi

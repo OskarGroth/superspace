@@ -1,4 +1,4 @@
-// swift-tools-version: 5.10
+// swift-tools-version: 6.0
 import PackageDescription
 
 let package = Package(
@@ -13,6 +13,9 @@ let package = Package(
         .executable(name: "superspace-swiftui-host", targets: ["SuperspaceSwiftUIHost"]),
         .executable(name: "superspace-sim-host", targets: ["SuperspaceSimHost"])
     ],
+    dependencies: [
+        .package(url: "https://github.com/OskarGroth/ZeroKit.git", revision: "7082d84bbdc5d47c25b797fff10a4cb9e26a21dc")
+    ],
     targets: [
         .target(
             name: "CMachIOSurface",
@@ -24,6 +27,9 @@ let package = Package(
         ),
         .target(
             name: "SuperspaceCore",
+            dependencies: [
+                .product(name: "ZeroKitCore", package: "ZeroKit")
+            ],
             path: "Sources/SuperspaceCore",
             linkerSettings: [
                 .linkedFramework("Metal"),
@@ -37,7 +43,11 @@ let package = Package(
         ),
         .executableTarget(
             name: "SuperspaceMetal",
-            dependencies: ["SuperspaceCore", "CMachIOSurface"],
+            dependencies: [
+                "SuperspaceCore",
+                "CMachIOSurface",
+                .product(name: "ZeroKitMac", package: "ZeroKit")
+            ],
             path: "Sources/SuperspaceMetal",
             linkerSettings: [
                 .linkedFramework("AppKit", .when(platforms: [.macOS])),
@@ -94,8 +104,13 @@ let package = Package(
         ),
         .testTarget(
             name: "SuperspaceCoreTests",
-            dependencies: ["SuperspaceCore"],
+            dependencies: [
+                "SuperspaceCore",
+                .product(name: "ZeroKitCore", package: "ZeroKit"),
+                .product(name: "ZeroKitTestKit", package: "ZeroKit")
+            ],
             path: "Tests/SuperspaceCoreTests"
         )
-    ]
+    ],
+    swiftLanguageModes: [.v5]
 )

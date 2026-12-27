@@ -96,6 +96,8 @@ struct ScrollEdgePocketUniforms {
     float intensity;
     float isLightMode;
     float topYPt;
+    float edgeFeatherPx;
+    float pad0;
     float4 tintColor;
 };
 
@@ -1390,8 +1392,14 @@ fragment float4 kawaseUpFragment(
     return sum / 12.0;
 }
 
+// Bitwise IEEE-754 finite sanitizer immune to fast-math optimizations (ZeroKit v0.3.0+ invariant).
+inline float4 zkSanitize4(float4 v, float4 fallback = float4(0.0, 0.0, 0.0, 1.0)) {
+    bool4 finiteMask = (as_type<uint4>(v) & uint4(0x7F800000u)) != uint4(0x7F800000u);
+    return select(fallback, v, finiteMask);
+}
+
 // 4-tap bilinear 4x4 box-average downsample from full-res sceneTex into 0.25x .rgba16Float mip 0.
-// Sanitizes non-finite float16 values so NaN can never propagate into downstream Gaussian mips.
+// Sanitizes non-finite float16 values per sample and output so NaN/Inf can never poison downstream mips.
 fragment float4 appleBlurCopyFragment(
     FullscreenOut in [[stage_in]],
     texture2d<float> srcTex [[texture(0)]],
@@ -1401,13 +1409,11 @@ fragment float4 appleBlurCopyFragment(
     float2 lo = u.texelSize * 0.5;
     float2 hi = max(u.maxUV - u.texelSize * 0.5, lo);
     float2 d = u.texelSize;
-    float4 avg = 0.25 * (
-        srcTex.sample(s, clamp(in.uv + float2(-d.x, -d.y), lo, hi)) +
-        srcTex.sample(s, clamp(in.uv + float2( d.x, -d.y), lo, hi)) +
-        srcTex.sample(s, clamp(in.uv + float2(-d.x,  d.y), lo, hi)) +
-        srcTex.sample(s, clamp(in.uv + float2( d.x,  d.y), lo, hi))
-    );
-    return select(float4(0.0, 0.0, 0.0, 1.0), avg, isfinite(avg));
+    float4 s0 = zkSanitize4(srcTex.sample(s, clamp(in.uv + float2(-d.x, -d.y), lo, hi)));
+    float4 s1 = zkSanitize4(srcTex.sample(s, clamp(in.uv + float2( d.x, -d.y), lo, hi)));
+    float4 s2 = zkSanitize4(srcTex.sample(s, clamp(in.uv + float2(-d.x,  d.y), lo, hi)));
+    float4 s3 = zkSanitize4(srcTex.sample(s, clamp(in.uv + float2( d.x,  d.y), lo, hi)));
+    return zkSanitize4(0.25 * (s0 + s1 + s2 + s3));
 }
 
 // 13-tap Gaussian mipmap downsample kernel (calibrated to macOS Liquid Glass 6-mip .rgba16Float pyramid).
@@ -1423,26 +1429,26 @@ fragment float4 appleBlurDownsampleFragment(
     float2 o1 = u.texelSize * 1.960085;
     float2 o2 = u.texelSize * 3.920676;
 
-    float4 sum = srcTex.sample(s, clamp(uv, lo, hi)) * 0.105497;
+    float4 sum = zkSanitize4(srcTex.sample(s, clamp(uv, lo, hi))) * 0.105497;
     sum += (
-        srcTex.sample(s, clamp(uv + float2(-o1.x, 0.0), lo, hi)) +
-        srcTex.sample(s, clamp(uv + float2( o1.x, 0.0), lo, hi)) +
-        srcTex.sample(s, clamp(uv + float2(0.0, -o1.y), lo, hi)) +
-        srcTex.sample(s, clamp(uv + float2(0.0,  o1.y), lo, hi))
+        zkSanitize4(srcTex.sample(s, clamp(uv + float2(-o1.x, 0.0), lo, hi))) +
+        zkSanitize4(srcTex.sample(s, clamp(uv + float2( o1.x, 0.0), lo, hi))) +
+        zkSanitize4(srcTex.sample(s, clamp(uv + float2(0.0, -o1.y), lo, hi))) +
+        zkSanitize4(srcTex.sample(s, clamp(uv + float2(0.0,  o1.y), lo, hi)))
     ) * 0.090186;
     sum += (
-        srcTex.sample(s, clamp(uv + float2(-o1.x, -o1.y), lo, hi)) +
-        srcTex.sample(s, clamp(uv + float2( o1.x, -o1.y), lo, hi)) +
-        srcTex.sample(s, clamp(uv + float2(-o1.x,  o1.y), lo, hi)) +
-        srcTex.sample(s, clamp(uv + float2( o1.x,  o1.y), lo, hi))
+        zkSanitize4(srcTex.sample(s, clamp(uv + float2(-o1.x, -o1.y), lo, hi))) +
+        zkSanitize4(srcTex.sample(s, clamp(uv + float2( o1.x, -o1.y), lo, hi))) +
+        zkSanitize4(srcTex.sample(s, clamp(uv + float2(-o1.x,  o1.y), lo, hi))) +
+        zkSanitize4(srcTex.sample(s, clamp(uv + float2( o1.x,  o1.y), lo, hi)))
     ) * 0.077098;
     sum += (
-        srcTex.sample(s, clamp(uv + float2(-o2.x, 0.0), lo, hi)) +
-        srcTex.sample(s, clamp(uv + float2( o2.x, 0.0), lo, hi)) +
-        srcTex.sample(s, clamp(uv + float2(0.0, -o2.y), lo, hi)) +
-        srcTex.sample(s, clamp(uv + float2(0.0,  o2.y), lo, hi))
+        zkSanitize4(srcTex.sample(s, clamp(uv + float2(-o2.x, 0.0), lo, hi))) +
+        zkSanitize4(srcTex.sample(s, clamp(uv + float2( o2.x, 0.0), lo, hi))) +
+        zkSanitize4(srcTex.sample(s, clamp(uv + float2(0.0, -o2.y), lo, hi))) +
+        zkSanitize4(srcTex.sample(s, clamp(uv + float2(0.0,  o2.y), lo, hi)))
     ) * 0.056341;
-    return select(float4(0.0, 0.0, 0.0, 1.0), sum, isfinite(sum));
+    return zkSanitize4(sum);
 }
 
 // High-precision Abramowitz & Stegun 7.1.26 complementary error function (|err| < 1.5e-7).
@@ -1475,6 +1481,19 @@ fragment float4 scrollEdgePocketFragment(
     if (px.x < u.boundsX.x || px.x > u.boundsX.y) {
         discard_fragment();
     }
+    float hMask = 1.0;
+    if (u.edgeFeatherPx > 0.5) {
+        float feather = max(0.5, min(u.edgeFeatherPx, max(1.0, (u.boundsX.y - u.boundsX.x) * 0.5)));
+        if (u.boundsX.x > 0.5) {
+            hMask *= smoothstep(u.boundsX.x, u.boundsX.x + feather, px.x);
+        }
+        if (u.boundsX.y < u.resolution.x - 0.5) {
+            hMask *= 1.0 - smoothstep(u.boundsX.y - feather, u.boundsX.y, px.x);
+        }
+        if (hMask <= 0.002) {
+            discard_fragment();
+        }
+    }
     float backing = max(u.backingScale, 1.0);
     float yPt = px.y / backing;
     if (yPt < u.topYPt) {
@@ -1482,7 +1501,7 @@ fragment float4 scrollEdgePocketFragment(
     }
     float localYPt = yPt - u.topYPt;
     float z = (localYPt - u.cutoffPt) / (1.41421356 * max(u.maskSigmaPt, 1.0));
-    float pocketMask = 0.5 * approxErfc(z);
+    float pocketMask = 0.5 * approxErfc(z) * hMask;
     if (pocketMask <= 0.002) {
         discard_fragment();
     }
@@ -2614,6 +2633,50 @@ vertex UIVertexOut uiSurfaceVertex(
     return out;
 }
 
+// Specialized zero-texture Mode 0 Solid / Translucent Surface + Border SDF evaluator (ZeroKit v0.4.0).
+// Shared by both `uiSolidFragment` (lean zero-texture PSO) and `uiSurfaceFragment` for bit-for-bit parity.
+inline float4 evaluateMode0SolidUI(UIVertexOut in) {
+    float2 halfSize = in.rect.zw * 0.5;
+    float radius = in.params0.x;
+    float borderW = in.params0.y;
+    float opacity = in.params0.w;
+
+    // Exact binary-coverage fast path for unrounded borderless solid quads (zero 1px AA creases)
+    if (radius < 0.25 && borderW <= 0.0) {
+        if (abs(in.localPos.x) > halfSize.x || abs(in.localPos.y) > halfSize.y) {
+            discard_fragment();
+        }
+        return float4(in.fillColor.rgb, in.fillColor.a * opacity);
+    }
+
+    float d = sdSquircle(in.localPos, halfSize, radius);
+    float aa = max(fwidth(d), 0.75);
+    float shapeMask = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, d);
+    if (shapeMask <= 0.001) {
+        discard_fragment();
+    }
+
+    float4 col = in.fillColor;
+    if (borderW > 0.0 && in.borderColor.a > 0.001) {
+        float borderMask = 1.0 - smoothstep(0.0, aa, abs(d + borderW * 0.5) - borderW * 0.5);
+        float bA = borderMask * in.borderColor.a;
+        float outA = bA + col.a * (1.0 - bA);
+        col.rgb = (outA > 1e-5) ? (in.borderColor.rgb * bA + col.rgb * col.a * (1.0 - bA)) / outA : float3(0.0);
+        col.a = outA;
+    }
+    return float4(col.rgb, col.a * shapeMask * opacity);
+}
+
+fragment float4 uiSolidFragment(UIVertexOut in [[stage_in]]) {
+    if (in.clipRect.z > 0.0 && in.clipRect.w > 0.0) {
+        if (in.pixelPos.x < in.clipRect.x || in.pixelPos.x > in.clipRect.x + in.clipRect.z ||
+            in.pixelPos.y < in.clipRect.y || in.pixelPos.y > in.clipRect.y + in.clipRect.w) {
+            discard_fragment();
+        }
+    }
+    return evaluateMode0SolidUI(in);
+}
+
 fragment float4 uiSurfaceFragment(
     UIVertexOut in [[stage_in]],
     texture2d<float> blurTex [[texture(0)]],
@@ -2714,14 +2777,20 @@ fragment float4 uiSurfaceFragment(
         return float4(clamp(col, 0.0, 1.0), smokeMask);
     }
 
-    // Mode 3: Soft Gaussian elevation shadow (reaches 0.0 smoothly well before quad boundary)
+    // Mode 3: Soft Gaussian elevation shadow with TPDF micro-dither (eliminates 8-bit dark-mode banding)
     if (mode == 3) {
         float spread = max(borderW, 4.0);
         float dist = max(d, 0.0);
         float t = dist / spread;
-        // Compactly supported smooth Gaussian-like kernel (exact 0 at dist >= 2.2 * spread)
+        // Compactly supported smooth Gaussian-like kernel (exact 0 at dist >= 2.25 * spread)
         float window = 1.0 - smoothstep(1.35, 2.25, t);
         float shadowAlpha = exp(-t * t * 2.4) * window * in.fillColor.a * opacity;
+        if (shadowAlpha <= 0.001) {
+            discard_fragment();
+        }
+        float n1 = ignDither(in.pixelPos);
+        float n2 = ignDither(in.pixelPos + float2(5.588238, 13.71923));
+        shadowAlpha = clamp(shadowAlpha + (n1 - n2) * (0.75 / 255.0) * saturate(shadowAlpha * 16.0), 0.0, 1.0);
         return float4(in.fillColor.rgb, shadowAlpha);
     }
 
@@ -3390,16 +3459,8 @@ fragment float4 uiSurfaceFragment(
         return float4(clamp(col, 0.0, 1.0), shapeMask * opacity);
     }
 
-    // Mode 0: Clean Solid / Translucent Surface + Crisp Border (Porter-Duff straight-alpha composite)
-    float4 col = in.fillColor;
-    if (borderW > 0.0 && in.borderColor.a > 0.001) {
-        float borderMask = 1.0 - smoothstep(0.0, aa, abs(d + borderW * 0.5) - borderW * 0.5);
-        float bA = borderMask * in.borderColor.a;
-        float outA = bA + col.a * (1.0 - bA);
-        col.rgb = (outA > 1e-5) ? (in.borderColor.rgb * bA + col.rgb * col.a * (1.0 - bA)) / outA : float3(0.0);
-        col.a = outA;
-    }
-    return float4(col.rgb, col.a * shapeMask * opacity);
+    // Mode 0: Clean Solid / Translucent Surface + Crisp Border (shared evaluator with `uiSolidFragment`)
+    return evaluateMode0SolidUI(in);
 }
 
 // ============================================================================
