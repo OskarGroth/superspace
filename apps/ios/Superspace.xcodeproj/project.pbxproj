@@ -17,6 +17,7 @@
 		AA1000082B00000100000001 /* IOSQRScannerViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000082B00000100000001 /* IOSQRScannerViewController.swift */; };
 		AA1000092B00000100000001 /* IOSVoiceEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000092B00000100000001 /* IOSVoiceEngine.swift */; };
 		AA1000102B00000100000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = AA2000102B00000100000001 /* Assets.xcassets */; };
+		AA1000122B00000100000001 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = AA2000122B00000100000001 /* PrivacyInfo.xcprivacy */; };
 		AA1000112B00000100000001 /* SuperspaceCore in Frameworks */ = {isa = PBXBuildFile; productRef = AA6000012B00000100000001 /* SuperspaceCore */; };
 /* End PBXBuildFile section */
 
@@ -33,6 +34,7 @@
 		AA2000092B00000100000001 /* IOSVoiceEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IOSVoiceEngine.swift; sourceTree = "<group>"; };
 		AA2000102B00000100000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		AA2000112B00000100000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		AA2000122B00000100000001 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -53,6 +55,7 @@
 				AA4000022B00000100000001 /* Sources */,
 				AA2000102B00000100000001 /* Assets.xcassets */,
 				AA2000112B00000100000001 /* Info.plist */,
+				AA2000122B00000100000001 /* PrivacyInfo.xcprivacy */,
 				AA4000032B00000100000001 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -146,6 +149,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				AA1000102B00000100000001 /* Assets.xcassets in Resources */,
+				AA1000122B00000100000001 /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -186,7 +190,7 @@
 				GCC_OPTIMIZATION_LEVEL = 0;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
-				MTL_FAST_MATH = YES;
+				MTL_FAST_MATH = NO;
 				ONLY_ACTIVE_ARCH = YES;
 				SDKROOT = iphoneos;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
@@ -208,7 +212,7 @@
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				MTL_ENABLE_DEBUG_INFO = NO;
-				MTL_FAST_MATH = YES;
+				MTL_FAST_MATH = NO;
 				SDKROOT = iphoneos;
 				SWIFT_COMPILATION_MODE = wholemodule;
 				SWIFT_VERSION = 5.0;

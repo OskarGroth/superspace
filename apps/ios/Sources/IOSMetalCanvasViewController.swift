@@ -127,6 +127,8 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
     private let caretBlinkSettleSeconds: CFTimeInterval = 10.6
     private var lastCaretActiveTarget: IOSTextInputBridge.Target = .none
     private var idleReclaimWorkItem: DispatchWorkItem?
+    private var axSceneGeneration: UInt64 = 0
+    private var longPressGesture: UILongPressGestureRecognizer?
 
     // 120Hz touch scroll + exponential momentum physics
     private enum ScrollTarget {
@@ -244,7 +246,7 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
     override func viewDidLoad() {
         super.viewDidLoad()
 
-        textInputBridge.attach(to: canvasView)
+        textInputBridge.attach(to: canvasView, renderer: renderer)
         textInputBridge.updateThemeAppearance(isLightMode: state.lightModeTarget)
         textInputBridge.onSubmitComposer = { [weak self] in
             self?.submitComposer()
@@ -259,6 +261,27 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
             self.requestRender()
         }
 
+        canvasView.onAccessibilityActivate = { [weak self] action in
+            self?.handleAccessibilityActivation(action)
+        }
+        canvasView.onAccessibilityFocusComposer = { [weak self] in
+            guard let self else { return }
+            self.controller.setFocus(.composer)
+            self.textInputBridge.focus(target: .composer)
+            self.state.markDirty()
+            self.requestRender()
+        }
+        canvasView.onAccessibilityFocusSecondaryField = { [weak self] fieldID in
+            guard let self else { return }
+            self.controller.focusSecondaryTextField(fieldID, fromKeyboard: false)
+            self.textInputBridge.focus(target: .secondary(fieldID))
+            self.state.markDirty()
+            self.requestRender()
+        }
+        canvasView.onAccessibilityScroll = { [weak self] direction in
+            self?.handleAccessibilityScroll(direction) ?? false
+        }
+
         voiceEngine.onSubmitUtterance = { [weak self] text in
             guard let self else { return }
             _ = self.client.sendMessage(text: text, voicePrompt: true, voiceMode: true, clearComposer: false)
@@ -267,7 +290,7 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         }
 
         setupGestureRecognizers()
-        setupKeyboardObservers()
+        setupSystemObservers()
         setupDisplayLink()
 
         canvasView.onGeometryChanged = { [weak self] in
@@ -311,6 +334,7 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         caretBlinkTimer = nil
         idleReclaimWorkItem?.cancel()
         idleReclaimWorkItem = nil
+        canvasView.clearAccessibilityCache()
         renderer.enterIdleMemoryReclaim()
         // Stop Voice Mode & release audio hardware cleanly when entering background
         if state.voiceModeActive {
@@ -603,7 +627,7 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         }
     }
 
-    private func setupKeyboardObservers() {
+    private func setupSystemObservers() {
         let nc = NotificationCenter.default
         nc.addObserver(
             self,
@@ -617,6 +641,36 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
             name: UIResponder.keyboardWillHideNotification,
             object: nil
         )
+        nc.addObserver(
+            self,
+            selector: #selector(handleDidReceiveMemoryWarningNotification(_:)),
+            name: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil
+        )
+        nc.addObserver(
+            self,
+            selector: #selector(handleAccessibilityDisplayOptionChanged(_:)),
+            name: UIAccessibility.reduceMotionStatusDidChangeNotification,
+            object: nil
+        )
+        nc.addObserver(
+            self,
+            selector: #selector(handleAccessibilityDisplayOptionChanged(_:)),
+            name: UIAccessibility.reduceTransparencyStatusDidChangeNotification,
+            object: nil
+        )
+    }
+
+    @objc private func handleDidReceiveMemoryWarningNotification(_ note: Notification) {
+        // Drop cached UIAccessibilityElement instances while keeping `latestAXScene` intact so a paused 0 Hz
+        // canvas can still lazily serve VoiceOver on demand without going blank.
+        canvasView.clearAccessibilityCache(preserveScene: true)
+        renderer.enterIdleMemoryReclaim()
+    }
+
+    @objc private func handleAccessibilityDisplayOptionChanged(_ note: Notification) {
+        state.markDirty()
+        requestRender()
     }
 
     @objc private func handleKeyboardWillChangeFrame(_ note: Notification) {
@@ -757,6 +811,8 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
             return
         }
         renderer.commitPresentedScene(scene)
+        axSceneGeneration &+= 1
+        canvasView.updateAccessibilityScene(scene, state: state, selection: renderer.selection, generation: axSceneGeneration)
 
         let hasMomentum = (momentumTarget != .none && abs(momentumVelocityY) > 12.0)
         let wantsContinuous = !state.allSpringsSettled
@@ -791,27 +847,29 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         let needsBlink = (target != .none) && !isSettled
         if needsBlink && caretBlinkTimer == nil {
             caretBlinkTimer = Timer.scheduledTimer(withTimeInterval: 0.54, repeats: true) { [weak self] _ in
-                guard let self, self.textInputBridge.activeTarget != .none else { return }
-                let elapsed = CACurrentMediaTime() - self.caretBlinkStartTime
-                if elapsed >= self.caretBlinkSettleSeconds {
-                    // Settle solid-visible so Metal reaches true 0 Hz and releases GPU driver idle heap.
-                    self.caretBlinkTimer?.invalidate()
-                    self.caretBlinkTimer = nil
-                    if !self.state.caretBlinkVisible {
-                        self.state.caretBlinkVisible = true
-                        self.requestRender()
+                MainActor.assumeIsolated {
+                    guard let self, self.textInputBridge.activeTarget != .none else { return }
+                    let elapsed = CACurrentMediaTime() - self.caretBlinkStartTime
+                    if elapsed >= self.caretBlinkSettleSeconds {
+                        // Settle solid-visible so Metal reaches true 0 Hz and releases GPU driver idle heap.
+                        self.caretBlinkTimer?.invalidate()
+                        self.caretBlinkTimer = nil
+                        if !self.state.caretBlinkVisible {
+                            self.state.caretBlinkVisible = true
+                            self.requestRender()
+                        }
+                        return
                     }
-                    return
-                }
-                if elapsed < 0.50 {
-                    if !self.state.caretBlinkVisible {
-                        self.state.caretBlinkVisible = true
-                        self.requestRender()
+                    if elapsed < 0.50 {
+                        if !self.state.caretBlinkVisible {
+                            self.state.caretBlinkVisible = true
+                            self.requestRender()
+                        }
+                        return
                     }
-                    return
+                    self.state.caretBlinkVisible.toggle()
+                    self.requestRender()
                 }
-                self.state.caretBlinkVisible.toggle()
-                self.requestRender()
             }
         } else if !needsBlink && caretBlinkTimer != nil {
             caretBlinkTimer?.invalidate()
@@ -838,6 +896,168 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         pan.require(toFail: edgePan)
         pan.delegate = self
         canvasView.addGestureRecognizer(pan)
+
+        let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
+        longPress.minimumPressDuration = 0.45
+        longPress.cancelsTouchesInView = false
+        longPress.delegate = self
+        canvasView.addGestureRecognizer(longPress)
+        self.longPressGesture = longPress
+    }
+
+    private func editableLongPressTarget(at pt: CGPoint, in scene: RenderScene) -> IOSTextInputBridge.Target? {
+        // Never focus underlying secondary fields or composer while the compact slide-over Sessions drawer covers the canvas!
+        if canvasView.bounds.width < 680 && state.compactDrawerSpring.position > 0.35 {
+            return nil
+        }
+        let scope = scene.accessibilitySnapshot.scope
+        if let field = scene.secondaryTextFields.last(where: { f in
+            guard KeyboardFocusNavigator.isSecondaryFieldAllowed(f.id, in: scope) else { return false }
+            guard !textInputBridge.isTargetSubmitting(.secondary(f.id)) else { return false }
+            return f.frameRectPt.insetBy(dx: -4, dy: -4).contains(pt)
+        }) {
+            return .secondary(field.id)
+        }
+        if scope == .main,
+           !scene.composerRectPt.isEmpty,
+           scene.composerRectPt.insetBy(dx: -6, dy: -6).contains(pt) {
+            if let hit = scene.topHitRegion(at: pt, enabledOnly: true),
+               hit.action != .focusComposer && hit.action != .artifactArea {
+                return nil
+            }
+            return .composer
+        }
+        return nil
+    }
+
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === longPressGesture {
+            guard let scene = renderer.lastScene else { return false }
+            let pt = gestureRecognizer.location(in: canvasView)
+            return editableLongPressTarget(at: pt, in: scene) != nil
+        }
+        return true
+    }
+
+    @objc private func handleLongPress(_ gesture: UILongPressGestureRecognizer) {
+        guard gesture.state == .began else { return }
+        momentumVelocityY = 0
+        momentumTarget = .none
+        let pt = gesture.location(in: canvasView)
+        guard let scene = renderer.lastScene,
+              let target = editableLongPressTarget(at: pt, in: scene) else {
+            return
+        }
+
+        switch target {
+        case .none:
+            return
+        case .secondary(let fieldID):
+            if textInputBridge.activeTarget != .secondary(fieldID) {
+                controller.focusSecondaryTextField(fieldID, fromKeyboard: false)
+                textInputBridge.focus(target: .secondary(fieldID))
+            }
+        case .composer:
+            if textInputBridge.activeTarget != .composer {
+                controller.setFocus(.composer)
+                textInputBridge.focus(target: .composer)
+            }
+        }
+        impactLight.impactOccurred()
+        canvasView.presentEditMenu(at: pt)
+        requestRender()
+    }
+
+    private func handleAccessibilityActivation(_ action: HitAction) {
+        state.noteUserInput()
+        if action == .sendPrompt
+            || action == .workSurfaceAction(.submitQuickCapture)
+            || action == .settingsSurfaceAction(.submitSettingsNewProfile)
+            || action == .routineSurfaceAction(.submitComposer) {
+            textInputBridge.commitMarkedTextIfNeeded()
+        } else if case .routineSurfaceAction(.editRoutine) = action {
+            textInputBridge.discardMarkedTextWithoutWriteback()
+            textInputBridge.blur()
+        } else if action == .routineSurfaceAction(.toggleComposerOpen) || action == .routineSurfaceAction(.closeComposer) {
+            textInputBridge.discardMarkedTextWithoutWriteback()
+        } else if case .modalSheetAction(let modalAction) = action,
+                  (modalAction == .submitNewSession || modalAction == .submitPairCode || modalAction == .submitGoalLauncher) {
+            textInputBridge.commitMarkedTextIfNeeded()
+        }
+        if textInputBridge.activeTarget != .none && !actionKeepsCurrentKeyboard(action) {
+            textInputBridge.blur()
+        }
+        impactLight.impactOccurred()
+        controller.handle(action: action)
+        syncTextInputAfterAction(action)
+        state.markDirty()
+        requestRender()
+    }
+
+    private func currentScrollOffset(for target: ScrollTarget) -> Double {
+        switch target {
+        case .none: return 0
+        case .drawer: return state.sidebarScrollY
+        case .chat: return state.threadScrollY
+        case .newSessionFolderList: return Double(state.newSessionSheet.folderScrollY)
+        case .reviewForwardChecklist: return Double(state.reviewForwardScrollY)
+        case .flow: return state.flowDisplayMode == .routines ? state.routinesScrollY : state.flowScrollY
+        case .diffs: return state.diffScrollY
+        case .orchestration: return state.orchestrationScrollY
+        case .settings: return state.settingsScrollY
+        case .surface: return state.artifactScrollY
+        case .fileViewer: return state.fileViewerScrollY
+        }
+    }
+
+    private func accessibilityScrollViewportHeight(for target: ScrollTarget, scene: RenderScene?) -> CGFloat {
+        switch target {
+        case .none: return 0
+        case .drawer:
+            if let r = scene?.compactDrawerRectPt, !r.isEmpty { return r.height }
+            return canvasView.bounds.height
+        case .chat:
+            if let r = scene?.chatThreadViewportRectPt, !r.isEmpty { return r.height }
+            return canvasView.bounds.height
+        case .newSessionFolderList:
+            return CGFloat(max(90, state.newSessionSheet.folderListViewportH))
+        case .reviewForwardChecklist:
+            return max(90, state.reviewForwardChecklistRect.height)
+        case .flow:
+            return scene?.flowSlotRectPt?.height ?? canvasView.bounds.height
+        case .diffs:
+            return scene?.diffsSlotRectPt?.height ?? canvasView.bounds.height
+        case .orchestration:
+            return scene?.orchestrationSlotRectPt?.height ?? canvasView.bounds.height
+        case .settings:
+            return scene?.settingsSheetRectPt.height ?? canvasView.bounds.height
+        case .surface:
+            return scene?.surfaceSlotRectPt?.height ?? canvasView.bounds.height
+        case .fileViewer:
+            return scene?.fileViewerSlotRectPt?.height ?? canvasView.bounds.height
+        }
+    }
+
+    private func handleAccessibilityScroll(_ direction: UIAccessibilityScrollDirection) -> Bool {
+        let center = CGPoint(x: canvasView.bounds.midX, y: canvasView.bounds.midY)
+        let target = resolveScrollTarget(at: center)
+        guard target != .none else { return false }
+        let before = currentScrollOffset(for: target)
+        let vpH = accessibilityScrollViewportHeight(for: target, scene: renderer.lastScene)
+        let pagePt = Double(max(72, vpH * 0.65))
+        switch direction {
+        case .down:
+            applyScrollDelta(pagePt, to: target)
+        case .up:
+            applyScrollDelta(-pagePt, to: target)
+        default:
+            return false
+        }
+        let after = currentScrollOffset(for: target)
+        guard abs(after - before) > 0.5 else { return false }
+        state.markDirty()
+        requestRender()
+        return true
     }
 
     @objc private func handleTap(_ gesture: UITapGestureRecognizer) {

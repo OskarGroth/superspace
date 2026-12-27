@@ -726,8 +726,12 @@ public enum KeyboardFocusNavigator {
 
     public static func isActionAllowed(_ action: HitAction, in scope: ActiveNavigationScope) -> Bool {
         switch scope {
-        case .newSession, .pairHost, .goalLauncher:
+        case .newSession, .goalLauncher:
             if case .modalSheetAction = action { return true }
+            return false
+        case .pairHost:
+            if case .modalSheetAction = action { return true }
+            if case .openQRScanner = action { return true }
             return false
         case .commandPalette:
             switch action {
