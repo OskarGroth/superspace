@@ -1089,7 +1089,8 @@ public enum SceneBuilder {
         var mentionWhisperRectPt: CGRect? = nil
         state.mentionPopupRectPt = .zero
         state.mentionPopupMaxScrollY = 0
-        let mentionOverlayAlpha = workspaceAlpha * voiceWorkspaceReveal
+        // P2 #11: Share the exact same `effectiveMentionOverlayAlpha()` curve as `WorkspaceState.isMentionPopupEffectivelyVisible`.
+        let mentionOverlayAlpha = state.effectiveMentionOverlayAlpha()
         if !hideCompactSettingsCapsule && mentionOverlayAlpha > 0.5 && !commandPalette.isOpen && !state.showOrbQuickMenu {
             if let mentionPopRect = SkyOverlayView.renderMentionAutocompletePopover(
                 ctx: ctx,
@@ -1121,19 +1122,12 @@ public enum SceneBuilder {
                 ambientInteractiveRectsPt.append(whisperRect.insetBy(dx: -4, dy: -4))
             }
         }
-        // P0 #1: Enforce strict pointer & AX occlusion — NEVER expose an approval button or approval AX text
-        // whose rect intersects the foreground mention autocomplete popup or whisper/recovery strip!
+        // P0 #1: Enforce strict pointer & AX occlusion — strip ANY approval/question hit region (both floating
+        // `.approval` cards AND inline `.slot` approval cards in Flow/Constellation!) plus occluded `.approval`/`.slot`
+        // AX static texts whenever their rect intersects the foreground mention autocomplete popup or whisper strip!
         let occludingMentionRects = [mentionPopupRectPt, mentionWhisperRectPt].compactMap { $0 }.filter { !$0.isEmpty }
         if !occludingMentionRects.isEmpty {
-            ctx.hitRegions.removeAll { region in
-                guard region.region == .approval else { return false }
-                let rect = region.effectiveClickableRectPt
-                return occludingMentionRects.contains(where: { $0.intersects(rect) })
-            }
-            ctx.axStaticTexts.removeAll { st in
-                guard st.region == .approval else { return false }
-                return occludingMentionRects.contains(where: { $0.intersects(st.rectPt) })
-            }
+            Self.stripOccludedApprovalControls(ctx: ctx, occludingRects: occludingMentionRects)
         }
 
         // 5G4. Compact Apple Liquid Glass Living Companion Orb Quick-Actions Popover
@@ -1987,5 +1981,35 @@ public enum SceneBuilder {
 
         ctx.activeLayer = prevLayer
         return (drawerRectPt: drawerRect, maxScrollY: maxScrollY)
+    }
+
+    /// True for any approval/permission/question/plan-decision hit action regardless of whether it was emitted
+    /// by a floating `.approval` card or an inline `.slot` approval card (`ApprovalCardView.renderInline`).
+    public static func isApprovalOrQuestionAction(_ action: HitAction) -> Bool {
+        switch action {
+        case .approveRequest, .denyRequest, .selectQuestionOption, .submitQuestionAnswers:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// P0 #1: Strips any approval/question hit region (both `.approval` AND inline `.slot` cards) and any
+    /// occluded `.approval`/`.slot` AX static text intersecting the foreground mention popup or whisper strip.
+    public static func stripOccludedApprovalControls(ctx: RenderContext, occludingRects: [CGRect]) {
+        guard !occludingRects.isEmpty else { return }
+        ctx.hitRegions.removeAll { region in
+            guard region.region == .approval || isApprovalOrQuestionAction(region.action) else { return false }
+            let rect = region.effectiveClickableRectPt
+            return occludingMentionRectsIntersect(occludingRects, rect: rect)
+        }
+        ctx.axStaticTexts.removeAll { st in
+            guard st.region == .approval || st.region == .slot else { return false }
+            return occludingMentionRectsIntersect(occludingRects, rect: st.rectPt)
+        }
+    }
+
+    private static func occludingMentionRectsIntersect(_ rects: [CGRect], rect: CGRect) -> Bool {
+        rects.contains(where: { $0.intersects(rect) })
     }
 }

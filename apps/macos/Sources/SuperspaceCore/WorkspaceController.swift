@@ -4047,11 +4047,11 @@ public final class WorkspaceController {
     public func trySubmitComposerAsInlineMention(fromVoice: Bool = false) -> Bool {
         guard !fromVoice else { return false }
         guard !state.mentionBypassActive else { return false }
-        guard !state.isExactActiveSessionKnownIneligibleForMentions else { return false }
+        // ONLY allow silent fallthrough to `sendMessage()` for known read-only `reviewOf` child sessions
+        // (or explicit bypass above) — NEVER when `activeSessionId == nil`, metadata is loading, offline, or archived!
+        guard !state.isExactActiveSessionKnownReviewChild else { return false }
         guard let parsed = InlineMentionHelper.parseLeadingMentions(state.composerEditor.text) else { return false }
 
-        // P1 #4: NEVER silently reroute an explicitly addressed `@Model` prompt into the parent session
-        // when session metadata is temporarily missing, attachments are attached, or host lacks support!
         guard let exactSess = state.exactActiveSession, !exactSess.id.isEmpty else {
             state.composerStatusNote = "Loading session state — retry in a moment or click Send normally"
             state.composerStatusExpiry = state.elapsedTime + 3.5
@@ -4060,6 +4060,13 @@ public final class WorkspaceController {
         }
         let sid = exactSess.id
         let parentName = InlineMentionHelper.backendDisplayName(exactSess.backend)
+
+        guard state.exactActiveSessionEligibleForMentions else {
+            state.composerStatusNote = "Inline @mentions unavailable in this session — click Send to \(parentName) instead"
+            state.composerStatusExpiry = state.elapsedTime + 3.5
+            state.markDirty()
+            return true
+        }
 
         guard state.pendingAttachments.isEmpty else {
             state.composerStatusNote = "Inline @mentions don’t support attachments — remove them or click Send to \(parentName) instead"

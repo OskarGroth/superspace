@@ -4741,17 +4741,23 @@ public final class WorkspaceState: @unchecked Sendable {
         return elapsed >= 0 && elapsed < 0.35
     }
 
+    /// Exact shared mention overlay opacity curve used by BOTH `SceneBuilder`/`SkyOverlayView`
+    /// AND `isMentionPopupEffectivelyVisible` (`> 0.5`) so rendering and keyboard interception
+    /// can NEVER disagree during `osPlane` summon or Voice Mode animations.
+    public func effectiveMentionOverlayAlpha() -> Float {
+        let summonRaw = (presentationMode == .osPlane) ? Float(clamp01(spaceSummonSpring.position)) : 1.0
+        let wsAlpha = (presentationMode == .osPlane) ? smoothstep(0.12, 0.94, summonRaw) : 1.0
+        let rawVoiceT = Float(clamp01(voiceModeSpring.position))
+        let voiceT = (presentationMode == .osPlane) ? (rawVoiceT * smoothstep(0.06, 0.94, summonRaw)) : rawVoiceT
+        let voiceReveal = 1.0 - smoothstep(0.0, 0.72, voiceT)
+        return wsAlpha * voiceReveal
+    }
+
     /// Canonical shared visibility predicate used by BOTH the renderer (`SceneBuilder`/`SkyOverlayView`)
-    /// AND `KeyEventRouter` so keyboard keys are NEVER intercepted before the popup is visually rendered
-    /// (including mid-transition `spaceSummonSpring`, `voiceModeSpring`, `compactDrawerSpring`, or sole Settings posture).
+    /// AND `KeyEventRouter` so keyboard keys are NEVER intercepted before the popup is visually rendered.
     public var isMentionPopupEffectivelyVisible: Bool {
         guard isMentionPopupVisible else { return false }
-        if presentationMode == .osPlane && (!isSummonedTarget || spaceSummonSpring.position <= 0.5) {
-            return false
-        }
-        if voiceModeSpring.position >= 0.5 {
-            return false
-        }
+        guard effectiveMentionOverlayAlpha() > 0.5 else { return false }
         if isCompactPhoneLayout && (compactDrawerOpen || compactDrawerSpring.position > 0.25) {
             return false
         }
@@ -4761,31 +4767,29 @@ public final class WorkspaceState: @unchecked Sendable {
         return true
     }
 
-    /// True when the active session is known to be explicitly ineligible (`reviewOf != nil`, archived, or offline),
-    /// as opposed to temporarily missing session metadata while loading.
-    public var isExactActiveSessionKnownIneligibleForMentions: Bool {
-        guard let sid = activeSessionId, !sid.isEmpty else { return true }
-        if sid.hasPrefix("offline-") { return true }
-        guard let sess = exactActiveSession else { return false }
-        if let rev = sess.reviewOf?.trimmingCharacters(in: .whitespacesAndNewlines), !rev.isEmpty {
-            return true
+    /// True ONLY when the active session is definitively known to be a read-only `reviewOf` child session.
+    /// When `activeSessionId == nil`, metadata is missing, archived, or offline, this returns `false` so
+    /// explicit leading `@Model <question>` drafts are NEVER silently rerouted to `sendMessage()`.
+    public var isExactActiveSessionKnownReviewChild: Bool {
+        guard let sess = exactActiveSession,
+              let rev = sess.reviewOf?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rev.isEmpty else {
+            return false
         }
-        if sess.status.lowercased() == "archived" {
-            return true
-        }
-        return false
+        return true
     }
 
-    /// Parsed leading `@Handle <question>` from the current composer draft whenever the session is NOT
-    /// known-ineligible (also parses when host is unsupported, attachments are pending, or metadata is still loading
-    /// so the whisper strip & submit path can warn and offer explicit bypass instead of silently rerouting to parent!).
+    /// Parsed leading `@Handle <question>` from the current composer draft whenever the active session
+    /// is NOT a known `reviewOf` child (still parses when `activeSessionId == nil`, metadata is loading,
+    /// attachments are pending, or host lacks support so the whisper strip & submit path block cleanly
+    /// with an explicit bypass option rather than silently rerouting to the parent session!).
     public var activeLeadingMentionParse: ParsedLeadingMentions? {
-        guard !isExactActiveSessionKnownIneligibleForMentions else { return nil }
+        guard !isExactActiveSessionKnownReviewChild else { return nil }
         guard !voiceModeActive, !desktopPilotActive else { return nil }
         return InlineMentionHelper.parseLeadingMentions(composerEditor.text)
     }
 
-    /// Active session's head failed mention draft recovery banner (FIFO queue per session — never clobbered by unrelated mentions).
+    /// Active session's head failed mention draft recovery banner (FIFO queue per session — never clobbered or silently dropped).
     public var activeFailedMentionDraft: FailedInlineMentionDraft? {
         guard let sid = activeSessionId, !sid.isEmpty else { return nil }
         return failedMentionDraftsBySession[sid]?.first
@@ -4797,9 +4801,6 @@ public final class WorkspaceState: @unchecked Sendable {
             queue[existingIdx] = draft
         } else {
             queue.append(draft)
-            if queue.count > 6 {
-                queue.removeFirst(queue.count - 6)
-            }
         }
         failedMentionDraftsBySession[draft.sessionId] = queue
     }

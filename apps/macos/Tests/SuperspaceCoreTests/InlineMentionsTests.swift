@@ -1433,6 +1433,114 @@ final class InlineMentionsTests: XCTestCase {
         XCTAssertFalse(spaceState.isMentionPopupVisible, "Autocomplete popup must close after accepting when space already followed caret")
     }
 
+    // MARK: - 5C. Pass-3 Codex Astra Sign-Off Regressions (Inline .slot Occlusion, activeSessionId == nil, Uncapped Queue, Shared Alpha)
+
+    func testPass3InlineSlotApprovalOcclusionNilSessionBlockUncappedQueueAndSharedAlpha() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let selection = NativeTextSelectionController()
+        let ctx = RenderContext(atlas: atlas, selection: selection)
+
+        // 1. P0 #1 (Inline `.slot` approval occlusion): ApprovalCardView.renderInline emits `.slot` hit regions!
+        let state = makePopulatedVisualState(lightMode: false, composerMode: .autocompletePopup)
+        let req = PendingRequestModel(
+            requestId: "req-inline-slot-1",
+            kind: "permission",
+            toolName: "Bash",
+            description: "Apply inline database migration",
+            revision: "1",
+            inputSummary: "npm run migrate"
+        )
+        let cardX: Float = 120
+        let cardY: Float = 400
+        let cardW: Float = 420
+        let inlineH = ApprovalCardView.renderInline(
+            ctx: ctx,
+            req: req,
+            state: state,
+            x: cardX,
+            y: cardY,
+            width: cardW,
+            alpha: 1.0,
+            clipPx: SIMD4<Float>(0, 0, 2000, 2000),
+            hitClipRect: nil,
+            interactive: true
+        )
+        XCTAssertGreaterThan(inlineH, 40)
+        // Also emit an overlapping `.slot` static text inside the inline approval card area
+        ctx.addAXStaticText(
+            id: "slot-inline-approval-title",
+            region: .slot,
+            text: "Allow Bash",
+            rectPt: CGRect(x: CGFloat(cardX + 12), y: CGFloat(cardY + 10), width: 200, height: 20),
+            isHeading: true
+        )
+        let preApprovalHits = ctx.hitRegions.filter { SceneBuilder.isApprovalOrQuestionAction($0.action) }
+        XCTAssertFalse(preApprovalHits.isEmpty, "renderInline must emit approval hit regions in `.slot` region")
+        XCTAssertTrue(preApprovalHits.allSatisfy { $0.region == .slot })
+
+        // Occlude the entire inline `.slot` approval card with a foreground mention popup rect
+        let popupRect = CGRect(x: CGFloat(cardX - 10), y: CGFloat(cardY - 10), width: CGFloat(cardW + 20), height: CGFloat(inlineH + 20))
+        SceneBuilder.stripOccludedApprovalControls(ctx: ctx, occludingRects: [popupRect])
+        let remainingApprovalHits = ctx.hitRegions.filter { SceneBuilder.isApprovalOrQuestionAction($0.action) }
+        XCTAssertTrue(remainingApprovalHits.isEmpty, "ALL occluded inline `.slot` approval hit regions must be stripped!")
+        XCTAssertFalse(ctx.axStaticTexts.contains(where: { $0.id == "slot-inline-approval-title" }), "Occluded inline `.slot` AX static text must be stripped!")
+
+        // 2. P1 #4: `activeSessionId == nil` with non-empty `sessions` MUST block explicit `@Codex review this` (NEVER fall through to sessions.first!)
+        let nilState = WorkspaceState(hostURL: Self.testHostURL, demoMode: false)
+        nilState.sessions = [
+            Self.makeSession(id: "sess-first", title: "First session", backend: "claude", status: "idle", cwd: "/repo"),
+            Self.makeSession(id: "sess-rev", title: "Review child", backend: "codex", status: "idle", cwd: "/repo", reviewOf: "sess-first")
+        ]
+        nilState.activeSessionId = nil
+        let nilCtrl = WorkspaceController(state: nilState)
+        nilState.composerEditor.setText("@Codex review this", selectEnd: true, recordUndo: false)
+        XCTAssertTrue(nilCtrl.trySubmitComposerAsInlineMention(), "activeSessionId == nil with explicit @Model must BLOCK (return true), NEVER fall through to sessions.first!")
+        XCTAssertEqual(nilState.composerEditor.text, "@Codex review this", "Blocked draft must remain intact")
+        XCTAssertNotNil(nilState.activeLeadingMentionParse, "Whisper strip should parse draft so user can see loading/bypass choice")
+
+        // Known `reviewOf != nil` child session DOES fall through normally to send to that review thread
+        nilState.activeSessionId = "sess-rev"
+        XCTAssertTrue(nilState.isExactActiveSessionKnownReviewChild)
+        XCTAssertFalse(nilCtrl.trySubmitComposerAsInlineMention(), "Known read-only reviewOf child must allow normal send to that review thread")
+
+        // 3. P2 #8: Uncapped failed-draft queue preserves ALL queued drafts without silently dropping the oldest!
+        let qState = WorkspaceState(hostURL: Self.testHostURL, demoMode: false)
+        qState.activeSessionId = "sess-q"
+        for i in 1...10 {
+            qState.enqueueFailedMentionDraft(FailedInlineMentionDraft(
+                clientId: "cid-\(i)",
+                sessionId: "sess-q",
+                rawInput: "@Codex question \(i)",
+                errorMessage: "Failed \(i)"
+            ))
+        }
+        XCTAssertEqual(qState.failedMentionDraftsBySession["sess-q"]?.count, 10, "Failed draft queue must NOT silently drop oldest drafts after 6")
+        XCTAssertEqual(qState.activeFailedMentionDraft?.clientId, "cid-1", "Oldest failed draft #1 must still be at head of FIFO queue")
+
+        // 4. P2 #11: Exact shared `effectiveMentionOverlayAlpha()` curve agrees 100% with `isMentionPopupEffectivelyVisible` across all transitions!
+        let animState = WorkspaceState(hostURL: Self.testHostURL, demoMode: false)
+        animState.sessions = [Self.makeSession(id: "sess-anim", title: "Anim", backend: "claude", status: "idle", cwd: "/repo")]
+        animState.activeSessionId = "sess-anim"
+        animState.focusTarget = .composer
+        animState.composerEditor.setText("@c", selectEnd: true, recordUndo: false)
+        animState.presentationMode = .osPlane
+        for summonPos in [0.0, 0.25, 0.5, 0.54, 0.75, 1.0] {
+            for voicePos in [0.0, 0.2, 0.35, 0.4, 0.6, 1.0] {
+                animState.spaceSummonSpring.snap(to: summonPos)
+                animState.voiceModeSpring.snap(to: voicePos)
+                let expectedVisible = animState.effectiveMentionOverlayAlpha() > 0.5
+                XCTAssertEqual(
+                    animState.isMentionPopupEffectivelyVisible,
+                    expectedVisible,
+                    "Mismatch at summonPos=\(summonPos), voicePos=\(voicePos): alpha=\(animState.effectiveMentionOverlayAlpha())"
+                )
+            }
+        }
+    }
+
     func testIPhoneTouchTargetsAt390x844() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("Metal device unavailable")
