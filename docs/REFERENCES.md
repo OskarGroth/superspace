@@ -28,11 +28,11 @@
 - **Superspace's design choice:** Self-hosted Tailscale Serve with `tailscale whois` device verification, single-use 60-second QR pairing, and zero telemetry.
 
 ### 4. ZeroKit (`OskarGroth/ZeroKit`)
-- **Role:** Direct SwiftPM dependency (`ZeroKitCore`, `ZeroKitMac`, `ZeroKitTestKit`) pinned in `apps/macos/Package.swift` for direct-to-Metal macOS & iOS UI primitives.
+- **Role:** Direct SwiftPM dependency (`ZeroKitCore`, `ZeroKitMac`, `ZeroKitTestKit`) pinned in `apps/macos/Package.swift` for direct-to-Metal macOS & iOS UI primitives (`38a40e5`, post-v1.3.0 / `ZeroKitUI` rename).
 - **Adopted directly & adapted:**
-  - `ZeroKitCore.SurfaceMaterial`, `ZeroKitCore.NavigationGestureRecognizers` (`ForceTouchStageLatch`, `TrackpadScrollGesturePhase`, `TrackpadSwipeBackRecognizer`), and `ZeroKitMac.ZeroKitBackdropBlurView` (`CABackdropLayer` + `tracksLuma` adaptive polarity + Reduce Transparency fallback) on floating macOS overlays.
-  - IEEE-safe `-fno-fast-math` Metal shader compilation + `zkSanitize4` 6-mip `.rgba16Float` optics, zero-texture `uiSolidPipeline`, `ZeroKitTestKit` (`ShaderProbe` & `PixelOracle`), and `1 UIView` iOS `UITextInput` / persistent VoiceOver / `PrivacyInfo.xcprivacy` host patterns.
-- **Superspace's design choice:** Preserves Dark Obsidian / Light Opal visual restraint and bespoke agentic engines (`ChatVirtualizer`, `LargeDocumentVirtualizer`, SkyLight OS Space, Chromium OSR, SwiftUI Preview, PTY Terminal, Living Orb).
+  - `ZeroKitCore.SurfaceMaterial`, `ZeroKitCore.NavigationGestureRecognizers` (`ForceTouchStageLatch`, `TrackpadScrollGesturePhase`, `TrackpadSwipeBackRecognizer`), `ZeroKitCore.RenderScene.AgentRefusalCode`, `ZeroKitCore.MorphGroup` / `Spring1D` physics, and `ZeroKitMac.ZeroKitBackdropBlurView` (`CABackdropLayer` + `tracksLuma` adaptive polarity + native Reduce Transparency `onLumaCleared` fallback) on floating macOS overlays.
+  - IEEE-safe `-fno-fast-math` Metal shader compilation + `zkSanitize4` 6-mip `.rgba16Float` optics, zero-texture `uiSolidPipeline`, single-pass blur pyramid telemetry, `ZeroKitTestKit` (`ShaderProbe` & `PixelOracle`), and `1 UIView` iOS `UITextInput` / persistent VoiceOver / `PrivacyInfo.xcprivacy` host patterns.
+- **Superspace's design choice:** Preserves Dark Obsidian / Light Opal visual restraint and Superspace's specialized `SuperspaceCore.RenderContext` + `SuperspaceMetalWindow` (`ChatVirtualizer`, `LargeDocumentVirtualizer`, SkyLight OS Space, Chromium OSR, SwiftUI Preview, PTY Terminal, Living Orb, Work Ledger, Routines). ZeroKit's `ZeroKitUI` module (formerly `ZeroKitRecipes`: stateless `MacOSControls`, `Components/`, and `Blocks/`), XDR `CompositorRenderHooks`, and `ZeroKitWindow.enableUnifiedToolbarChrome` target `ZeroKitCore.RenderContext` / `ZeroKitWindow` and stock macOS 27 chrome, so Superspace intentionally keeps them optional for future standalone/sandboxed auxiliary canvases rather than replacing the main workspace window.
 
 ## Official local agent harnesses
 

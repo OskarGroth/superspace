@@ -1,7 +1,58 @@
 import CoreGraphics
 import Foundation
+import ZeroKitCore
 
 // MARK: - Deterministic Semantic HitRegion IDs & Ghost-Click Diagnostics
+
+/// Canonical machine-readable refusal codes shared directly with `ZeroKitCore` (ZeroKit v1.3.0).
+public typealias AgentRefusalCode = ZeroKitCore.RenderScene.AgentRefusalCode
+
+/// Result of resolving a semantic target identifier within a scene's hit regions.
+public enum TargetResolution: Equatable {
+    case resolved(index: Int, region: HitRegion)
+    case notFound
+    case ambiguous(matchCount: Int)
+}
+
+/// Shared redaction policy for `--agent-inspect` action logs so sensitive pairing inputs
+/// (`.pairHostCode`, `.pairHostURL`, or any `.secure` secondary field) never leak into JSON output.
+public enum AgentInspectActionRedactor {
+    public static func shouldRedactInput(fieldID: SecondaryTextFieldID?, in scene: RenderScene) -> Bool {
+        guard let fieldID else { return false }
+        if fieldID == .pairHostCode || fieldID == .pairHostURL {
+            return true
+        }
+        return scene.secondaryTextFields.first(where: { $0.id == fieldID })?.kind == .secure
+    }
+
+    public static func redactedText(_ raw: String, fieldID: SecondaryTextFieldID?, in scene: RenderScene) -> (text: String, redacted: Bool) {
+        if shouldRedactInput(fieldID: fieldID, in: scene) {
+            return ("[redacted]", true)
+        }
+        return (raw, false)
+    }
+
+    public static func redactedKey(_ rawKey: String, fieldID: SecondaryTextFieldID?, in scene: RenderScene) -> (key: String, redacted: Bool) {
+        if shouldRedactInput(fieldID: fieldID, in: scene) {
+            return ("[redacted]", true)
+        }
+        return (rawKey, false)
+    }
+
+    public static func shouldRedactAXValue(identifier: String, isSecureSubrole: Bool, in scene: RenderScene) -> Bool {
+        if isSecureSubrole {
+            return true
+        }
+        let prefix = "superspace-field-"
+        if identifier.hasPrefix(prefix) {
+            let raw = String(identifier.dropFirst(prefix.count))
+            if let fid = SecondaryTextFieldID(rawValue: raw) {
+                return shouldRedactInput(fieldID: fid, in: scene)
+            }
+        }
+        return false
+    }
+}
 
 public extension ControlSemantics {
     var kindName: String {
@@ -136,6 +187,26 @@ public struct GhostClickDiagnostic: Codable, Equatable, Sendable {
     public let reason: String
     public let candidateCount: Int
 
+    /// Stable machine-readable refusal code aligned with `ZeroKitCore.RenderScene.AgentRefusalCode`
+    /// (`nil` when `reachable == true`).
+    public var refusalCode: AgentRefusalCode? {
+        guard !reachable else { return nil }
+        switch reason {
+        case "targetNotInScene":
+            return .elementNotFound
+        case "ambiguousElement":
+            return .ambiguousElement
+        case "targetDisabled":
+            return .targetDisabled
+        case "higherZOrder", "interceptedByOverlay":
+            return .targetCovered
+        case "pointOutsideTargetBounds", "clippedByAncestor":
+            return .elementNotHittable
+        default:
+            return .elementNotHittable
+        }
+    }
+
     public init(
         target: String,
         pointPt: [Double],
@@ -169,15 +240,23 @@ public enum ScopedClickOutcome: Equatable {
 
 public extension RenderScene {
     /// Returns a 1:1 array of unique deterministic semantic IDs parallel to `hitRegions`.
-    /// Explicit `HitRegion.id` values are reserved first so generated `#2`, `#3`, ... suffixes
-    /// can never collide with an explicit ID.
+    /// Unique explicit `HitRegion.id` values are reserved verbatim so generated `#2`, `#3`, ... suffixes
+    /// can never collide with an explicit ID. Duplicate explicit IDs are ALL suffixed (`#1`, `#2`, ...)
+    /// so every advertised canonical ID round-trips cleanly via `resolveTarget`, while querying the
+    /// un-disambiguated raw duplicate ID still fails deterministically with `.ambiguous`.
     static func deduplicatedHitRegionIDs(for regions: [HitRegion]) -> [String] {
-        var reservedExplicit = Set<String>()
-        reservedExplicit.reserveCapacity(regions.count)
+        var explicitCounts: [String: Int] = [:]
+        explicitCounts.reserveCapacity(regions.count)
         for region in regions {
             if let explicit = region.id, !explicit.isEmpty {
-                reservedExplicit.insert(explicit)
+                explicitCounts[explicit, default: 0] += 1
             }
+        }
+
+        var allExplicitIDs = Set<String>()
+        allExplicitIDs.reserveCapacity(explicitCounts.count)
+        for id in explicitCounts.keys {
+            allExplicitIDs.insert(id)
         }
 
         var assigned = Set<String>()
@@ -187,17 +266,34 @@ public extension RenderScene {
         out.reserveCapacity(regions.count)
 
         for region in regions {
-            let hasExplicit = (region.id.map { !$0.isEmpty } ?? false)
+            let explicitID = region.id.flatMap { $0.isEmpty ? nil : $0 }
             let base = region.baseResolvedID
 
-            if hasExplicit && !assigned.contains(base) {
-                assigned.insert(base)
-                baseCounters[base] = max(baseCounters[base] ?? 0, 1)
-                out.append(base)
+            if let explicit = explicitID {
+                if explicitCounts[explicit] == 1 && !assigned.contains(explicit) {
+                    assigned.insert(explicit)
+                    baseCounters[explicit] = max(baseCounters[explicit] ?? 0, 1)
+                    out.append(explicit)
+                    continue
+                }
+                // Duplicate explicit ID: disambiguate every occurrence starting at #1 while skipping
+                // EVERY explicit ID (unique or duplicated) so published canonical IDs can never collide
+                // with an ambiguous raw explicit ID.
+                var k = (baseCounters[explicit] ?? 0) + 1
+                while true {
+                    let candidate = "\(explicit)#\(k)"
+                    if !allExplicitIDs.contains(candidate) && !assigned.contains(candidate) {
+                        assigned.insert(candidate)
+                        baseCounters[explicit] = k
+                        out.append(candidate)
+                        break
+                    }
+                    k += 1
+                }
                 continue
             }
 
-            if !hasExplicit && !reservedExplicit.contains(base) && !assigned.contains(base) {
+            if !allExplicitIDs.contains(base) && !assigned.contains(base) {
                 assigned.insert(base)
                 baseCounters[base] = max(baseCounters[base] ?? 0, 1)
                 out.append(base)
@@ -207,7 +303,7 @@ public extension RenderScene {
             var k = max(2, (baseCounters[base] ?? 1) + 1)
             while true {
                 let candidate = "\(base)#\(k)"
-                if !reservedExplicit.contains(candidate) && !assigned.contains(candidate) {
+                if !allExplicitIDs.contains(candidate) && !assigned.contains(candidate) {
                     assigned.insert(candidate)
                     baseCounters[base] = k
                     out.append(candidate)
@@ -223,10 +319,35 @@ public extension RenderScene {
         Self.deduplicatedHitRegionIDs(for: hitRegions)
     }
 
-    func hitRegion(forID targetID: String) -> (index: Int, region: HitRegion)? {
-        let ids = deduplicatedHitRegionIDs()
+    /// Deterministically resolves `targetID`: refuses ambiguous duplicate explicit `HitRegion.id`
+    /// values instead of silently picking the first match, while preserving unique deduplicated
+    /// canonical IDs (e.g. `topbar.settings`, `topbar.settings#2`) for auto-derived regions.
+    static func resolveTarget(in regions: [HitRegion], id targetID: String) -> TargetResolution {
+        var explicitMatches: [Int] = []
+        for (idx, region) in regions.enumerated() where region.id == targetID {
+            explicitMatches.append(idx)
+        }
+        if explicitMatches.count == 1 {
+            let idx = explicitMatches[0]
+            return .resolved(index: idx, region: regions[idx])
+        }
+        if explicitMatches.count > 1 {
+            return .ambiguous(matchCount: explicitMatches.count)
+        }
+        let ids = deduplicatedHitRegionIDs(for: regions)
         for (idx, id) in ids.enumerated() where id == targetID {
-            return (idx, hitRegions[idx])
+            return .resolved(index: idx, region: regions[idx])
+        }
+        return .notFound
+    }
+
+    func resolveTarget(forID targetID: String) -> TargetResolution {
+        Self.resolveTarget(in: hitRegions, id: targetID)
+    }
+
+    func hitRegion(forID targetID: String) -> (index: Int, region: HitRegion)? {
+        if case .resolved(let idx, let region) = resolveTarget(forID: targetID) {
+            return (idx, region)
         }
         return nil
     }
@@ -309,8 +430,24 @@ public extension RenderScene {
         documentReviewActive: Bool = false
     ) -> GhostClickDiagnostic {
         let ids = deduplicatedHitRegionIDs(for: regions)
-        let targetIndex = ids.firstIndex(of: intendedTargetID)
-        let targetRegion = targetIndex.map { regions[$0] }
+        let resolution = resolveTarget(in: regions, id: intendedTargetID)
+        let targetIndex: Int?
+        let targetRegion: HitRegion?
+        let isAmbiguous: Bool
+        switch resolution {
+        case .resolved(let idx, let region):
+            targetIndex = idx
+            targetRegion = region
+            isAmbiguous = false
+        case .ambiguous:
+            targetIndex = nil
+            targetRegion = nil
+            isAmbiguous = true
+        case .notFound:
+            targetIndex = nil
+            targetRegion = nil
+            isAmbiguous = false
+        }
         let visible = targetRegion != nil
         let enabled = targetRegion?.isEnabled ?? false
 
@@ -352,7 +489,11 @@ public extension RenderScene {
         let interceptedBy: String?
         let reason: String
 
-        if !visible {
+        if isAmbiguous {
+            reachable = false
+            interceptedBy = winnerID
+            reason = "ambiguousElement"
+        } else if !visible {
             reachable = false
             interceptedBy = winnerID
             reason = "targetNotInScene"

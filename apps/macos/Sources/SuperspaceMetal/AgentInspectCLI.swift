@@ -255,7 +255,13 @@ enum AgentInspectCLI {
                         snap = try captureSnapshot()
                         actionLog.append(["op": "resize", "width": Double(vpW), "height": Double(vpH), "ok": true])
                     } catch {
-                        let rec: [String: Any] = ["op": "resize", "ok": false, "reason": "invalidViewport", "detail": error.localizedDescription]
+                        let rec: [String: Any] = [
+                            "op": "resize",
+                            "ok": false,
+                            "reason": "invalidViewport",
+                            "refusalCode": AgentRefusalCode.invalidArguments.rawValue,
+                            "detail": error.localizedDescription
+                        ]
                         actionLog.append(rec)
                         failedActions.append(rec)
                     }
@@ -263,7 +269,12 @@ enum AgentInspectCLI {
                 case "scroll":
                     let rawDy = act["dy"] as? Double ?? 0
                     guard rawDy.isFinite else {
-                        let rec: [String: Any] = ["op": "scroll", "ok": false, "reason": "nonFiniteDelta"]
+                        let rec: [String: Any] = [
+                            "op": "scroll",
+                            "ok": false,
+                            "reason": "nonFiniteDelta",
+                            "refusalCode": AgentRefusalCode.invalidArguments.rawValue
+                        ]
                         actionLog.append(rec)
                         failedActions.append(rec)
                         continue
@@ -307,18 +318,29 @@ enum AgentInspectCLI {
 
                 case "type":
                     guard let text = act["text"] as? String, !text.isEmpty else {
-                        let rec: [String: Any] = ["op": "type", "ok": false, "reason": "missingText"]
+                        let rec: [String: Any] = [
+                            "op": "type",
+                            "ok": false,
+                            "reason": "missingText",
+                            "refusalCode": AgentRefusalCode.invalidArguments.rawValue
+                        ]
                         actionLog.append(rec)
                         failedActions.append(rec)
                         continue
                     }
                     // Route through MetalWorkspaceView's exact NSTextInputClient secondary-field + composer pipeline.
-                    if view.activeFocusedSecondaryFieldID() == nil {
+                    let activeFieldID = view.activeFocusedSecondaryFieldID()
+                    if activeFieldID == nil {
                         view.controller.setFocus(.composer)
                     }
+                    let logged = AgentInspectActionRedactor.redactedText(text, fieldID: activeFieldID, in: snap.scene)
                     view.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
                     snap = try captureSnapshot()
-                    actionLog.append(["op": "type", "text": text, "ok": true])
+                    if logged.redacted {
+                        actionLog.append(["op": "type", "text": logged.text, "redacted": true, "ok": true])
+                    } else {
+                        actionLog.append(["op": "type", "text": logged.text, "ok": true])
+                    }
 
                 case "key":
                     let keyName = (act["key"] as? String ?? "").lowercased()
@@ -327,14 +349,23 @@ enum AgentInspectCLI {
                     if (act["shift"] as? Bool) == true { mods.insert(.shift) }
                     if (act["option"] as? Bool) == true { mods.insert(.option) }
                     if (act["ctrl"] as? Bool) == true { mods.insert(.control) }
+                    let activeFieldID = view.activeFocusedSecondaryFieldID()
+                    let loggedKey = AgentInspectActionRedactor.redactedKey(keyName, fieldID: activeFieldID, in: snap.scene)
                     guard let (keyCode, chars) = mapKeyName(keyName) else {
-                        let rec: [String: Any] = ["op": "key", "key": keyName, "ok": false, "reason": "unsupportedKey"]
+                        var rec: [String: Any] = [
+                            "op": "key",
+                            "key": loggedKey.key,
+                            "ok": false,
+                            "reason": "unsupportedKey",
+                            "refusalCode": AgentRefusalCode.invalidArguments.rawValue
+                        ]
+                        if loggedKey.redacted { rec["redacted"] = true }
                         actionLog.append(rec)
                         failedActions.append(rec)
                         continue
                     }
                     let env = KeyRoutingEnvironment(
-                        activeFocusedSecondaryField: view.activeFocusedSecondaryFieldID()
+                        activeFocusedSecondaryField: activeFieldID
                     )
                     let route = KeyEventRouter.route(
                         event: KeyEvent(keyCode: keyCode, characters: chars, charactersIgnoringModifiers: chars, modifiers: mods),
@@ -350,7 +381,7 @@ enum AgentInspectCLI {
                         view.controller.executePaletteCommand(cmd)
                         handled = true
                     case .interpretTextInput(let target):
-                        if case .composer = target, view.activeFocusedSecondaryFieldID() == nil {
+                        if case .composer = target, activeFieldID == nil {
                             view.controller.setFocus(.composer)
                         }
                         if keyCode == KeyEventRouter.keyBackspace {
@@ -369,9 +400,19 @@ enum AgentInspectCLI {
                     }
                     snap = try captureSnapshot()
                     if handled {
-                        actionLog.append(["op": "key", "key": keyName, "ok": true, "handled": true])
+                        var rec: [String: Any] = ["op": "key", "key": loggedKey.key, "ok": true, "handled": true]
+                        if loggedKey.redacted { rec["redacted"] = true }
+                        actionLog.append(rec)
                     } else {
-                        let rec: [String: Any] = ["op": "key", "key": keyName, "ok": false, "handled": false, "reason": "keyNotHandled"]
+                        var rec: [String: Any] = [
+                            "op": "key",
+                            "key": loggedKey.key,
+                            "ok": false,
+                            "handled": false,
+                            "reason": "keyNotHandled",
+                            "refusalCode": AgentRefusalCode.keyNotHandled.rawValue
+                        ]
+                        if loggedKey.redacted { rec["redacted"] = true }
                         actionLog.append(rec)
                         failedActions.append(rec)
                     }
@@ -379,32 +420,70 @@ enum AgentInspectCLI {
                 case "click", "diagnose_click":
                     let targetID = act["id"] as? String
                     if op == "diagnose_click" && (targetID == nil || targetID?.isEmpty == true) {
-                        let rec: [String: Any] = ["op": op, "target": "missing", "ok": false, "reason": "missingTargetID"]
+                        let rec: [String: Any] = [
+                            "op": op,
+                            "target": "missing",
+                            "ok": false,
+                            "reason": "missingTargetID",
+                            "refusalCode": AgentRefusalCode.invalidArguments.rawValue
+                        ]
                         actionLog.append(rec)
                         failedDiagnoses.append(rec)
                         continue
                     }
                     var clickPt: CGPoint? = nil
                     if let tid = targetID, !tid.isEmpty {
-                        guard let match = snap.scene.hitRegion(forID: tid) else {
-                            let rec: [String: Any] = ["op": op, "target": tid, "ok": false, "reason": "targetNotInScene"]
+                        switch snap.scene.resolveTarget(forID: tid) {
+                        case .notFound:
+                            let rec: [String: Any] = [
+                                "op": op,
+                                "target": tid,
+                                "ok": false,
+                                "reason": "targetNotInScene",
+                                "refusalCode": AgentRefusalCode.elementNotFound.rawValue
+                            ]
                             actionLog.append(rec)
                             failedDiagnoses.append(rec)
                             continue
-                        }
-                        let eff = match.region.effectiveClickableRectPt
-                        if eff.width <= 0.5 || eff.height <= 0.5 {
-                            let rec: [String: Any] = ["op": op, "target": tid, "ok": false, "reason": "clippedByAncestor"]
+                        case .ambiguous(let matchCount):
+                            let rec: [String: Any] = [
+                                "op": op,
+                                "target": tid,
+                                "ok": false,
+                                "reason": "ambiguousElement",
+                                "matchCount": matchCount,
+                                "refusalCode": AgentRefusalCode.ambiguousElement.rawValue
+                            ]
                             actionLog.append(rec)
                             failedDiagnoses.append(rec)
                             continue
+                        case .resolved(_, let region):
+                            let eff = region.effectiveClickableRectPt
+                            if eff.width <= 0.5 || eff.height <= 0.5 {
+                                let rec: [String: Any] = [
+                                    "op": op,
+                                    "target": tid,
+                                    "ok": false,
+                                    "reason": "clippedByAncestor",
+                                    "refusalCode": AgentRefusalCode.elementNotHittable.rawValue
+                                ]
+                                actionLog.append(rec)
+                                failedDiagnoses.append(rec)
+                                continue
+                            }
+                            clickPt = CGPoint(x: eff.midX, y: eff.midY)
                         }
-                        clickPt = CGPoint(x: eff.midX, y: eff.midY)
                     } else if let x = act["x"] as? Double, let y = act["y"] as? Double {
                         guard x.isFinite, y.isFinite,
                               x >= -10_000, x <= 100_000,
                               y >= -10_000, y <= 100_000 else {
-                            let rec: [String: Any] = ["op": op, "target": "invalidPoint", "ok": false, "reason": "invalidCoordinates"]
+                            let rec: [String: Any] = [
+                                "op": op,
+                                "target": "invalidPoint",
+                                "ok": false,
+                                "reason": "invalidCoordinates",
+                                "refusalCode": AgentRefusalCode.invalidArguments.rawValue
+                            ]
                             actionLog.append(rec)
                             failedActions.append(rec)
                             continue
@@ -412,7 +491,13 @@ enum AgentInspectCLI {
                         clickPt = CGPoint(x: x, y: y)
                     }
                     guard let pt = clickPt else {
-                        let rec: [String: Any] = ["op": op, "target": targetID ?? "unknown", "ok": false, "reason": "missingTargetOrPoint"]
+                        let rec: [String: Any] = [
+                            "op": op,
+                            "target": targetID ?? "unknown",
+                            "ok": false,
+                            "reason": "missingTargetOrPoint",
+                            "refusalCode": AgentRefusalCode.invalidArguments.rawValue
+                        ]
                         actionLog.append(rec)
                         failedActions.append(rec)
                         continue
@@ -443,6 +528,9 @@ enum AgentInspectCLI {
                             "reason": diag.reason,
                             "candidateCount": diag.candidateCount
                         ]
+                        if let refusalCode = diag.refusalCode {
+                            diagDict["refusalCode"] = refusalCode.rawValue
+                        }
                         if !diag.reachable {
                             failedDiagnoses.append(diagDict)
                         }
@@ -468,29 +556,68 @@ enum AgentInspectCLI {
                                 snap = try captureSnapshot()
                             } else {
                                 reachable = false
-                                let rec: [String: Any] = ["op": op, "target": targetID ?? ptLabel, "ok": false, "reason": "interceptedByOverlay", "interceptedBy": overlayID]
+                                let rec: [String: Any] = [
+                                    "op": op,
+                                    "target": targetID ?? ptLabel,
+                                    "ok": false,
+                                    "reason": "interceptedByOverlay",
+                                    "refusalCode": AgentRefusalCode.targetCovered.rawValue,
+                                    "interceptedBy": overlayID
+                                ]
                                 actionLog.append(rec)
                                 failedActions.append(rec)
                                 continue
                             }
+                        case .hit(_, let top) where !top.isEnabled:
+                            reachable = false
+                            let rec: [String: Any] = [
+                                "op": op,
+                                "target": targetID ?? ptLabel,
+                                "ok": false,
+                                "reason": "targetDisabled",
+                                "refusalCode": AgentRefusalCode.targetDisabled.rawValue
+                            ]
+                            actionLog.append(rec)
+                            failedActions.append(rec)
+                            continue
                         default:
                             reachable = false
-                            let rec: [String: Any] = ["op": op, "target": targetID ?? ptLabel, "ok": false, "reason": "noHitAtPoint"]
+                            let rec: [String: Any] = [
+                                "op": op,
+                                "target": targetID ?? ptLabel,
+                                "ok": false,
+                                "reason": "noHitAtPoint",
+                                "refusalCode": AgentRefusalCode.elementNotHittable.rawValue
+                            ]
                             actionLog.append(rec)
                             failedActions.append(rec)
                             continue
                         }
                     }
 
-                    actionLog.append([
+                    var actionEntry: [String: Any] = [
                         "op": op,
                         "target": targetID ?? ptLabel,
                         "ok": reachable,
                         "diagnostic": diagDict
-                    ])
+                    ]
+                    if !reachable {
+                        if let reason = diagDict["reason"] as? String {
+                            actionEntry["reason"] = reason
+                        }
+                        if let refusalCode = diagDict["refusalCode"] as? String {
+                            actionEntry["refusalCode"] = refusalCode
+                        }
+                    }
+                    actionLog.append(actionEntry)
 
                 default:
-                    let rec: [String: Any] = ["op": op, "ok": false, "reason": "unsupportedOp"]
+                    let rec: [String: Any] = [
+                        "op": op,
+                        "ok": false,
+                        "reason": "unsupportedOp",
+                        "refusalCode": AgentRefusalCode.unsupportedOp.rawValue
+                    ]
                     actionLog.append(rec)
                     failedActions.append(rec)
                 }
@@ -514,14 +641,22 @@ enum AgentInspectCLI {
                 let roleRaw = el.accessibilityRole()?.rawValue ?? "AXUnknown"
                 axRoleSet.insert(roleRaw)
                 let kids = el.accessibilityChildren() ?? []
+                let axID = el.accessibilityIdentifier() ?? ""
                 var node: [String: Any] = [
-                    "id": el.accessibilityIdentifier() ?? "",
+                    "id": axID,
                     "role": roleRaw,
                     "label": el.accessibilityLabel() ?? "",
                     "enabled": el.isAccessibilityEnabled(),
                     "childCount": kids.count
                 ]
-                if let val = el.accessibilityValue() as? String, !val.isEmpty {
+                let redactAXValue = AgentInspectActionRedactor.shouldRedactAXValue(
+                    identifier: axID,
+                    isSecureSubrole: el.accessibilitySubrole() == .secureTextField,
+                    in: snap.scene
+                )
+                if !redactAXValue,
+                   let val = el.accessibilityValue() as? String,
+                   !val.isEmpty {
                     node["value"] = String(val.prefix(120))
                 }
                 let childNodes = kids.compactMap { serializeAX($0) }
@@ -583,6 +718,7 @@ enum AgentInspectCLI {
                 "axRoles": Array(axRoleSet).sorted(),
                 "cachedGlyphs": view.renderer.atlas.cachedGlyphCount,
                 "atlasResets": view.renderer.atlas.resetCount,
+                "blurPyramidPasses": view.renderer.lastBlurPyramidPassCount,
                 "ringBufferBytes": view.renderer.totalRingBufferBytes
             ],
             "hitRegions": hitRegionsDTO,
