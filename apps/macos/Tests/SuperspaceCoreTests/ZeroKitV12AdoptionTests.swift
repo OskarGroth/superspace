@@ -352,6 +352,29 @@ final class ZeroKitV12AdoptionTests: XCTestCase {
         view.reduceTransparencyOverride = true
         XCTAssertFalse(view.isLiveBlurActive)
 
+        // ZeroKit v1.3 (`df5c86d`): `tracksLuma` + `onLumaCleared` + late-callback rejection under Reduce Transparency
+        view.reduceTransparencyOverride = false
+        view.tracksLuma = true
+        var observedSamples: [Bool] = []
+        var clearedCount = 0
+        view.onLumaChanged = { _, isLight in
+            observedSamples.append(isLight)
+        }
+        view.onLumaCleared = {
+            clearedCount += 1
+        }
+        view.ingestLumaSampleForTesting(0.75)
+        XCTAssertEqual(observedSamples, [true], "Live backdrop must report light luminance when Reduce Transparency is off")
+        XCTAssertEqual(clearedCount, 0)
+
+        view.reduceTransparencyOverride = true
+        XCTAssertEqual(clearedCount, 1, "Turning on Reduce Transparency must clear cached luma and fire onLumaCleared")
+
+        // Late CABackdropLayer delegate callbacks arriving after Reduce Transparency enabled must be ignored
+        view.simulateLateBackdropCallbackForTesting(0.10)
+        view.ingestLumaSampleForTesting(0.10)
+        XCTAssertEqual(observedSamples, [true], "Late callbacks must not mutate polarity while Reduce Transparency is active")
+
         // Hysteresis + deadband luma observer preserves 0 Hz idle and prevents mid-tone flicker
         var callbackCount = 0
         var lastLight = false
@@ -373,4 +396,176 @@ final class ZeroKitV12AdoptionTests: XCTestCase {
         XCTAssertFalse(lastLight)
     }
     #endif
+
+    // MARK: - 8. ZeroKit v1.3 AgentRefusalCode & Deterministic Blur Pyramid Telemetry
+
+    func testAgentRefusalCodesAndAmbiguousTargetResolutionAlignWithZeroKitV13() {
+        XCTAssertTrue(SuperspaceCore.AgentRefusalCode.self == ZeroKitCore.RenderScene.AgentRefusalCode.self)
+
+        let r1 = HitRegion(id: "dup.button", rectPt: CGRect(x: 10, y: 10, width: 80, height: 30), action: .toggleTheme)
+        let r2 = HitRegion(id: "dup.button", rectPt: CGRect(x: 100, y: 10, width: 80, height: 30), action: .toggleSettings)
+        let ok = HitRegion(id: "btn.ok", rectPt: CGRect(x: 200, y: 10, width: 80, height: 30), action: .sendPrompt)
+        let disabled = HitRegion(id: "btn.disabled", rectPt: CGRect(x: 300, y: 10, width: 80, height: 30), action: .sendPrompt, isEnabled: false)
+        let regions = [r1, r2, ok, disabled]
+
+        XCTAssertEqual(RenderScene.resolveTarget(in: regions, id: "dup.button"), .ambiguous(matchCount: 2))
+        XCTAssertEqual(RenderScene.resolveTarget(in: regions, id: "missing"), .notFound)
+
+        // Every published canonical ID must round-trip cleanly through resolveTarget & diagnoseClick,
+        // while the un-disambiguated colliding explicit ID ("dup.button") is refused as ambiguous.
+        let publishedIDs = RenderScene.deduplicatedHitRegionIDs(for: regions)
+        XCTAssertEqual(publishedIDs, ["dup.button#1", "dup.button#2", "btn.ok", "btn.disabled"])
+        for (expectedIndex, publishedID) in publishedIDs.enumerated() {
+            if case .resolved(let resolvedIndex, _) = RenderScene.resolveTarget(in: regions, id: publishedID) {
+                XCTAssertEqual(resolvedIndex, expectedIndex, "Published canonical ID \(publishedID) must round-trip")
+            } else {
+                XCTFail("Expected published canonical ID \(publishedID) to resolve cleanly")
+            }
+        }
+        let firstDupDiag = RenderScene.diagnoseClick(in: regions, at: CGPoint(x: 30, y: 20), intendedTargetID: "dup.button#1")
+        XCTAssertTrue(firstDupDiag.reachable)
+        XCTAssertNil(firstDupDiag.refusalCode)
+
+        // Nested explicit suffix collisions (`x, x, x#1, x#1`): generated suffixes must skip ALL explicit IDs
+        // so every published canonical ID still round-trips cleanly while both raw colliding IDs stay ambiguous.
+        let nestedRegions: [SuperspaceCore.HitRegion] = [
+            SuperspaceCore.HitRegion(id: "x", rectPt: CGRect(x: 0, y: 0, width: 20, height: 20), action: .toggleTheme),
+            SuperspaceCore.HitRegion(id: "x", rectPt: CGRect(x: 30, y: 0, width: 20, height: 20), action: .toggleSettings),
+            SuperspaceCore.HitRegion(id: "x#1", rectPt: CGRect(x: 60, y: 0, width: 20, height: 20), action: .sendPrompt),
+            SuperspaceCore.HitRegion(id: "x#1", rectPt: CGRect(x: 90, y: 0, width: 20, height: 20), action: .promptNewSession)
+        ]
+        let nestedPublished = RenderScene.deduplicatedHitRegionIDs(for: nestedRegions)
+        XCTAssertEqual(nestedPublished, ["x#2", "x#3", "x#1#1", "x#1#2"])
+        XCTAssertEqual(RenderScene.resolveTarget(in: nestedRegions, id: "x"), .ambiguous(matchCount: 2))
+        XCTAssertEqual(RenderScene.resolveTarget(in: nestedRegions, id: "x#1"), .ambiguous(matchCount: 2))
+        for (expectedIndex, publishedID) in nestedPublished.enumerated() {
+            if case .resolved(let resolvedIndex, _) = RenderScene.resolveTarget(in: nestedRegions, id: publishedID) {
+                XCTAssertEqual(resolvedIndex, expectedIndex)
+            } else {
+                XCTFail("Expected nested published ID \(publishedID) to round-trip")
+            }
+        }
+
+        let ambigDiag = RenderScene.diagnoseClick(in: regions, at: CGPoint(x: 30, y: 20), intendedTargetID: "dup.button")
+        XCTAssertFalse(ambigDiag.reachable)
+        XCTAssertEqual(ambigDiag.reason, "ambiguousElement")
+        XCTAssertEqual(ambigDiag.refusalCode, .ambiguousElement)
+
+        let missingDiag = RenderScene.diagnoseClick(in: regions, at: CGPoint(x: 30, y: 20), intendedTargetID: "missing")
+        XCTAssertEqual(missingDiag.refusalCode, .elementNotFound)
+
+        let disabledDiag = RenderScene.diagnoseClick(in: regions, at: CGPoint(x: 320, y: 20), intendedTargetID: "btn.disabled")
+        XCTAssertEqual(disabledDiag.refusalCode, .targetDisabled)
+
+        let okDiag = RenderScene.diagnoseClick(in: regions, at: CGPoint(x: 220, y: 20), intendedTargetID: "btn.ok")
+        XCTAssertTrue(okDiag.reachable)
+        XCTAssertNil(okDiag.refusalCode)
+
+        let coveredDiag = RenderScene.diagnoseClick(
+            in: regions,
+            at: CGPoint(x: 220, y: 20),
+            intendedTargetID: "btn.ok",
+            commandPaletteOpen: true,
+            commandPaletteRectPt: CGRect(x: 0, y: 0, width: 100, height: 100)
+        )
+        XCTAssertEqual(coveredDiag.refusalCode, .targetCovered)
+    }
+
+    func testAgentInspectActionRedactorProtectsPairingAndSecureFields() {
+        let emptyScene = RenderScene(
+            hitRegions: [],
+            composerRectPt: .zero,
+            capsuleRectPt: .zero,
+            modalPromptRectPt: nil,
+            webSlotRectPt: nil,
+            terminalSlotRectPt: nil,
+            diffsSlotRectPt: nil,
+            surfaceSlotRectPt: nil,
+            slotRectsPt: [],
+            activeArtifactRectPt: .zero,
+            chatColumnRectPt: .zero,
+            sidebarWidthPt: 0,
+            webSlotGeo: nil,
+            shaderSlotGeo: nil,
+            glassBandsPx: [],
+            fullyCoveredByOpaqueSlot: false,
+            webSlotSizePt: nil,
+            terminalGridSize: nil
+        )
+
+        // Both pairing fields (.pairHostCode & .pairHostURL) must redact text AND key logs (including rejected keys)
+        for sensitiveField in [SecondaryTextFieldID.pairHostCode, SecondaryTextFieldID.pairHostURL] {
+            let textOut = AgentInspectActionRedactor.redactedText("849201", fieldID: sensitiveField, in: emptyScene)
+            XCTAssertEqual(textOut.text, "[redacted]")
+            XCTAssertTrue(textOut.redacted)
+
+            let keyOut = AgentInspectActionRedactor.redactedKey("unsupported_secret_key", fieldID: sensitiveField, in: emptyScene)
+            XCTAssertEqual(keyOut.key, "[redacted]")
+            XCTAssertTrue(keyOut.redacted)
+
+            XCTAssertTrue(
+                AgentInspectActionRedactor.shouldRedactAXValue(
+                    identifier: "superspace-field-\(sensitiveField.rawValue)",
+                    isSecureSubrole: false,
+                    in: emptyScene
+                ),
+                "AX serialization must also redact \(sensitiveField.rawValue)"
+            )
+        }
+
+        // Ordinary composer / search inputs remain visible for debugging
+        let composerText = AgentInspectActionRedactor.redactedText("hello", fieldID: nil, in: emptyScene)
+        XCTAssertEqual(composerText.text, "hello")
+        XCTAssertFalse(composerText.redacted)
+
+        let searchKey = AgentInspectActionRedactor.redactedKey("k", fieldID: .commandPaletteQuery, in: emptyScene)
+        XCTAssertEqual(searchKey.key, "k")
+        XCTAssertFalse(searchKey.redacted)
+        XCTAssertFalse(
+            AgentInspectActionRedactor.shouldRedactAXValue(
+                identifier: "superspace-field-\(SecondaryTextFieldID.commandPaletteQuery.rawValue)",
+                isSecureSubrole: false,
+                in: emptyScene
+            )
+        )
+        XCTAssertTrue(
+            AgentInspectActionRedactor.shouldRedactAXValue(
+                identifier: "custom-secret",
+                isSecureSubrole: true,
+                in: emptyScene
+            )
+        )
+    }
+
+    func testScrollEdgePocketUsesAtMostSingleBlurPyramidPass() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let renderer = try makeTestRenderer(device: device)
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: true)
+        state.populateOfflineFallbackIfEmpty()
+        state.threadScrollY = 180.0
+        state.scrollSpring.snap(to: 180.0)
+
+        let scene = renderer.prepareScene(
+            state: state,
+            windowW: 820,
+            windowH: 520,
+            scale: 2.0,
+            useNativeOverlayComposer: false,
+            publishScene: false
+        )
+        _ = try XCTUnwrap(renderer.encodeOffscreenDisplayP3(scene: scene, state: state))
+        XCTAssertEqual(renderer.lastBlurPyramidPassCount, 1, "ScrollEdgePocket must execute exactly one 6-mip blur pyramid pass")
+        XCTAssertTrue(renderer.lastGlassPyramidValid)
+        XCTAssertFalse(renderer.lastGlassPyramidUsedFallback)
+
+        // When blur pyramid encoder creation fails at mip 0, telemetry must report 0 completed pyramids and fallback active
+        renderer.debugFailGlassEncoderAtStage = 0
+        defer { renderer.debugFailGlassEncoderAtStage = nil }
+        _ = try XCTUnwrap(renderer.encodeOffscreenDisplayP3(scene: scene, state: state))
+        XCTAssertEqual(renderer.lastBlurPyramidPassCount, 0, "Failed blur pyramid must report 0 completed pyramid passes")
+        XCTAssertFalse(renderer.lastGlassPyramidValid)
+        XCTAssertTrue(renderer.lastGlassPyramidUsedFallback)
+    }
 }

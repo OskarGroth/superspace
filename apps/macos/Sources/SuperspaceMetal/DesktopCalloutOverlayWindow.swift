@@ -39,7 +39,6 @@ private final class LiquidGlassCalloutPillView: NSView {
     private var liveBackdropIsLight: Bool?
     private var lastAppliedEffectiveLight: Bool?
     private var lastAppliedCornerRadius: CGFloat = -1
-    private var accessibilityObserver: NSObjectProtocol?
 
     override var isFlipped: Bool { true }
 
@@ -53,11 +52,16 @@ private final class LiquidGlassCalloutPillView: NSView {
         backdropView.autoresizingMask = [.width, .height]
         backdropView.windowServerAware = true
         backdropView.onLumaChanged = { [weak self] _, isLightBackdrop in
-            guard let self, !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency else { return }
+            guard let self else { return }
             if self.liveBackdropIsLight != isLightBackdrop {
                 self.liveBackdropIsLight = isLightBackdrop
                 self.applyEffectiveAppearance()
             }
+        }
+        backdropView.onLumaCleared = { [weak self] in
+            guard let self, self.liveBackdropIsLight != nil else { return }
+            self.liveBackdropIsLight = nil
+            self.applyEffectiveAppearance()
         }
         addSubview(backdropView)
 
@@ -73,24 +77,8 @@ private final class LiquidGlassCalloutPillView: NSView {
         labelField.isBezeled = false
         addSubview(labelField)
 
-        accessibilityObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.syncLumaTrackingForWindowAndAccessibility(hasWindow: self?.window != nil)
-            }
-        }
-
         layoutLabel()
         applyEffectiveAppearance(force: true)
-    }
-
-    deinit {
-        if let obs = accessibilityObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(obs)
-        }
     }
 
     @available(*, unavailable)
@@ -100,14 +88,10 @@ private final class LiquidGlassCalloutPillView: NSView {
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         super.viewWillMove(toWindow: newWindow)
-        syncLumaTrackingForWindowAndAccessibility(hasWindow: newWindow != nil)
-    }
-
-    private func syncLumaTrackingForWindowAndAccessibility(hasWindow: Bool) {
-        let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
-        let shouldTrack = hasWindow && !reduceTransparency
-        backdropView.tracksLuma = shouldTrack
-        if !shouldTrack {
+        // ZeroKitBackdropBlurView natively pauses CABackdropLayer luma tracking when Reduce Transparency
+        // turns on and invokes `onLumaCleared` after CATransaction commit.
+        backdropView.tracksLuma = (newWindow != nil)
+        if newWindow == nil && liveBackdropIsLight != nil {
             liveBackdropIsLight = nil
             applyEffectiveAppearance()
         }

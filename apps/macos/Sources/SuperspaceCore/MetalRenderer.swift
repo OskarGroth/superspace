@@ -114,6 +114,8 @@ public final class MetalRenderer {
     public private(set) var lastGlassPyramidValid: Bool = false
     /// Records whether the most recent frame fell back to `fallbackGlassTex` due to a blur encoder failure.
     public private(set) var lastGlassPyramidUsedFallback: Bool = false
+    /// Deterministic count of 6-mip blur pyramid passes encoded in the most recent frame (`0` when skipped, `1` when active).
+    public private(set) var lastBlurPyramidPassCount: Int = 0
     /// Internal test hook to deterministically simulate a failed `makeRenderCommandEncoder` at a specific mip level
     /// (`-1` = Pass 1 `sceneTex`, `0..5` = `glassMipTex` mip level) or allocation failure (`-2` = `glassMipTex` alloc)
     /// and verify the ZeroKit `417ce8e` fallback invariant.
@@ -975,6 +977,10 @@ public final class MetalRenderer {
         forceContoursRefresh: Bool,
         appWindowProvider: AppWindowTextureProvider?
     ) -> (succeeded: Bool, renderedContours: Bool) {
+        lastGlassPyramidValid = false
+        lastGlassPyramidUsedFallback = false
+        lastBlurPyramidPassCount = 0
+
         let currentSlot = ringSlot
         guard let batchRanges = uploadLayerBuffers(slot: currentSlot) else {
             return (false, false)
@@ -1280,8 +1286,6 @@ public final class MetalRenderer {
         var overlayUVScale = SIMD2<Float>(1.0, 1.0)
         var overlayBlurMaxUV = SIMD2<Float>(1.0, 1.0)
         var overlaySceneMaxUV = SIMD2<Float>(1.0, 1.0)
-        lastGlassPyramidValid = false
-        lastGlassPyramidUsedFallback = false
 
         let hasScrollPocket = (scene.scrollEdgePocket?.intensity ?? 0) > 0.002
         if backdropAlpha >= 0.005 && (!glassBandsPx.isEmpty || hasScrollPocket), let sTex = sceneTex {
@@ -1352,6 +1356,7 @@ public final class MetalRenderer {
                             max(0.001, bucketUVScale.y - 0.5 / Float(max(1, sTex.height)))
                         )
                         lastGlassPyramidValid = true
+                        lastBlurPyramidPassCount += 1
                     } else {
                         // Commit 417ce8e invariant: never sample a partially encoded `.rgba16Float` pyramid.
                         activeBlurTex = fallbackGlassTex
