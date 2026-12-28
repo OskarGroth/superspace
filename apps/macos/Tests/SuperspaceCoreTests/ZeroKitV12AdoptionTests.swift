@@ -261,6 +261,20 @@ final class ZeroKitV12AdoptionTests: XCTestCase {
         list.updateHeight(at: 1, to: 100)
         XCTAssertEqual(list.totalHeight, 232, accuracy: 0.01)
         XCTAssertEqual(list.topY(for: 2), 148, accuracy: 0.01)
+
+        // ZeroKit #19 (`f82e956`): MorphGroup live retuning preserves velocity + isSettled(id:) checks all 6 channels
+        let morph = ZeroKitCore.MorphGroup(response: 0.34, dampingFraction: 0.86)
+        _ = morph.resolve(id: "pill", targetRect: CGRect(x: 0, y: 0, width: 100, height: 32), targetRadiusPt: 16, targetOpacity: 1)
+        XCTAssertTrue(morph.isSettled(id: "pill"))
+        _ = morph.resolve(id: "pill", targetRect: CGRect(x: 80, y: 0, width: 140, height: 32), targetRadiusPt: 16, targetOpacity: 1)
+        XCTAssertTrue(morph.step(dt: 1.0 / 120.0))
+        XCTAssertFalse(morph.isSettled(id: "pill"))
+        morph.setTiming(response: 0.22, dampingFraction: 0.90)
+        XCTAssertFalse(morph.isSettled(id: "pill"), "In-place retuning must preserve live velocity without snapping")
+        for _ in 0..<240 {
+            if !morph.step(dt: 1.0 / 120.0) { break }
+        }
+        XCTAssertTrue(morph.isSettled(id: "pill"))
     }
 
     // MARK: - 6. ZeroKitCore Navigation Gesture Deduplication
