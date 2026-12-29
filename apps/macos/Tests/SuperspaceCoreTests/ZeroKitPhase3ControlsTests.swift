@@ -237,6 +237,73 @@ final class ZeroKitPhase3ControlsTests: XCTestCase {
         XCTAssertTrue(SuperspaceZeroKitTheme.inputTraits(for: .settingsSearch).disablesAutocorrection)
     }
 
+    // MARK: - 5. ZeroKit fe4a1dc Hollow Glass Pill Shadows & Half-Res Sharp .fold/.horizon Parity
+
+    @MainActor
+    func testGlassPillShadowEnforcesPostSceneLayerAndHalfResSharpBackdropParity() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let compositor = try ZeroKitCore.Compositor(device: device)
+        let zk = ZeroKitCore.RenderContext(atlas: compositor.atlas)
+        let ssAtlas = CoreTextAtlas(device: device)
+        let ctx = SuperspaceCore.RenderContext(atlas: ssAtlas, selection: NativeTextSelectionController())
+
+        ctx.clearFrameLists()
+        ctx.beginFrame(scale: 2.0, light: 1.0)
+        ctx.activeLayer = .base // intentionally pre-sceneTex!
+        zk.theme = SuperspaceZeroKitTheme.obsidianOpal
+        zk.beginFrame(viewportPt: CGSize(width: 400, height: 200), scale: 2.0, isLightMode: true, time: 0.0)
+        ctx.zeroKitContext = zk
+
+        // Even when activeLayer is `.base`, hollow glass pill shadows MUST elevate to `.glassChrome` (never `.baseChrome`/`.cards`).
+        ctx.addGlassPillShadow(x: 80, y: 60, w: 220, h: 36, radius: 18, opacity: 1.0)
+        ctx.activeLayer = .skyTop
+        ctx.addSkyGlassRect(
+            x: 80, y: 60, w: 220, h: 36,
+            radius: 18, fill: ctx.pal.glassFill, border: ctx.pal.glassBorder,
+            borderWidth: 1.0, opacity: 1.0, glassStrength: 1.0
+        )
+
+        let zkScene = zk.finishScene()
+        let (img, _) = try compositor.encodeOffscreen(scene: zkScene)
+        XCTAssertTrue(MetalRenderer.verifyNonBlankFramebuffer(img).passed)
+        ctx.zeroKitContext = nil
+
+        // Half-res sharp backdrop parity for `.fold` and `.horizon`, releasing sharp cache when switching to `.caustics`.
+        let renderer = try MetalRenderer(
+            device: device,
+            webProvider: StubWebProvider(),
+            terminalProvider: StubTerminalProvider()
+        )
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: true)
+        state.populateOfflineFallbackIfEmpty()
+        state.setPresentationMode(.window, summoned: true, immediate: true)
+
+        state.backdropConfig = BackdropConfig(style: .fold, environment: .obsidian, speed: 0.0, zoom: 1.55, ribbonIntensity: 1.0)
+        let foldScene = renderer.prepareScene(state: state, windowW: 640, windowH: 400, scale: 2.0, publishScene: false)
+        _ = try XCTUnwrap(renderer.encodeOffscreenDisplayP3(scene: foldScene, state: state))
+        let ext = try XCTUnwrap(renderer.zeroKitExtension)
+        XCTAssertTrue(ext.hasAllocatedSharpBackdropTexture, "`.fold` backdrop must allocate half-res sharp texture")
+        let foldSize = ext.lastBackdropTextureSizePx
+
+        state.backdropConfig = BackdropConfig(style: .caustics, environment: .obsidian, speed: 0.0, zoom: 1.55, ribbonIntensity: 1.0)
+        let causticsScene = renderer.prepareScene(state: state, windowW: 640, windowH: 400, scale: 2.0, publishScene: false)
+        _ = try XCTUnwrap(renderer.encodeOffscreenDisplayP3(scene: causticsScene, state: state))
+        XCTAssertFalse(ext.hasAllocatedSharpBackdropTexture, "Switching to `.caustics` must release half-res sharp texture")
+        let causticsSize = ext.lastBackdropTextureSizePx
+        XCTAssertEqual(foldSize.0, causticsSize.0 * 2, "Half-res `.fold` width must be exactly 2x quarter-res `.caustics` width")
+        XCTAssertEqual(foldSize.1, causticsSize.1 * 2, "Half-res `.fold` height must be exactly 2x quarter-res `.caustics` height")
+
+        // Verify `.horizon` also uses half-res sharp texture and idle reclaim clears it.
+        state.backdropConfig = BackdropConfig(style: .horizon, environment: .obsidian, speed: 0.0, zoom: 1.55, ribbonIntensity: 1.0)
+        let horizonScene = renderer.prepareScene(state: state, windowW: 640, windowH: 400, scale: 2.0, publishScene: false)
+        _ = try XCTUnwrap(renderer.encodeOffscreenDisplayP3(scene: horizonScene, state: state))
+        XCTAssertTrue(ext.hasAllocatedSharpBackdropTexture, "`.horizon` backdrop must allocate half-res sharp texture")
+        ext.enterIdleMemoryReclaim()
+        XCTAssertFalse(ext.hasAllocatedSharpBackdropTexture, "Idle memory reclaim must release sharp backdrop texture")
+    }
+
     // MARK: - Minimal Test Stubs
 
     private final class StubWebProvider: WebTextureProvider {

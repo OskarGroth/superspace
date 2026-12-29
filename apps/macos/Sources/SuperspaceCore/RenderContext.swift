@@ -902,10 +902,12 @@ public final class RenderContext {
         x: Float, y: Float, w: Float, h: Float,
         radius: Float,
         spread: Float,
-        opacity: Float
+        opacity: Float,
+        offsetY: Float = 0,
+        hollow: Bool = false
     ) {
         layerUI[activeLayer.rawValue].append(UIInstanceGPU(
-            rect: SIMD4<Float>(x * scale, y * scale, w * scale, h * scale),
+            rect: SIMD4<Float>(x * scale, (y + offsetY) * scale, w * scale, h * scale),
             clipRect: .zero,
             fillColor: SIMD4<Float>(0, 0, 0, 1.0),
             borderColor: .zero,
@@ -913,16 +915,47 @@ public final class RenderContext {
             params1: .zero
         ))
         if let zk = zeroKitContext, opacity > 0.002, w > 0.5, h > 0.5 {
+            // Hollow Liquid Glass shadows must live on `.glassChrome` or higher (never `.baseChrome`/`.cards`)
+            // so downward drop shadows never refract into the HDR glass rim (ZeroKit fe4a1dc invariant).
+            let targetLayer: ZeroKitCore.RenderLayer = (hollow && activeLayer.rawValue < RenderLayer.skyBack.rawValue)
+                ? .glassChrome
+                : activeZeroKitLayer
             zk.addSoftShadow(
                 CGRect(x: CGFloat(x), y: CGFloat(y), width: CGFloat(w), height: CGFloat(h)),
                 radiusPt: radius,
                 sigmaPt: max(2.0, spread * 0.5),
-                offsetYPt: 0,
+                offsetYPt: offsetY,
                 color: SIMD4<Float>(0, 0, 0, opacity),
                 opacity: 1.0,
-                layer: activeZeroKitLayer
+                occluderOpaque: hollow,
+                layer: targetLayer
             )
         }
+    }
+
+    /// Emits a macOS 27.2 QuartzCore-calibrated hollow downward drop shadow (`offsetY = +6.5pt`, `sigma = 4.5pt`,
+    /// `occluderOpaque = true`) strictly on `.glassChrome` or higher so floating Liquid Glass pills stay luminous
+    /// inside and never refract their own shadow into the HDR glass rim (ZeroKit `fe4a1dc`).
+    public func addGlassPillShadow(
+        x: Float, y: Float, w: Float, h: Float,
+        radius: Float,
+        opacity: Float = 1.0,
+        sigmaPt: Float = 4.5,
+        offsetYPt: Float = 6.5
+    ) {
+        guard opacity > 0.002, w > 0.5, h > 0.5 else { return }
+        let shadowAlpha = mixFloat(0.060, 0.022, light) * min(1.0, max(0.0, opacity))
+        addShadowRect(
+            x: x,
+            y: y,
+            w: w,
+            h: h,
+            radius: radius,
+            spread: sigmaPt * 2.0,
+            opacity: shadowAlpha,
+            offsetY: offsetYPt,
+            hollow: true
+        )
     }
 
     /// Emits a Mode 2 Living Glass Canvas Orb supporting all 12 projections, physical SDF morphing,

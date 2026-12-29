@@ -3340,10 +3340,10 @@ public enum ChatView {
                 let pillY = threadBottom - pillH - 10
                 let glassFill = mixColor(SIMD4<Float>(0.09, 0.10, 0.13, 0.76), SIMD4<Float>(0.97, 0.97, 0.99, 0.84), light)
                 let glassRim = mixColor(SIMD4<Float>(1.0, 1.0, 1.0, 0.18), SIMD4<Float>(0.07, 0.07, 0.08, 0.12), light)
-                ctx.addShadowRect(
-                    x: pillX, y: pillY + 3, w: pillW, h: pillH,
-                    radius: pillH * 0.5, spread: 12,
-                    opacity: pillAlpha * mixFloat(0.32, 0.14, light)
+                ctx.addGlassPillShadow(
+                    x: pillX, y: pillY, w: pillW, h: pillH,
+                    radius: pillH * 0.5,
+                    opacity: pillAlpha
                 )
                 ctx.addSkyGlassRect(
                     x: pillX, y: pillY, w: pillW, h: pillH,
