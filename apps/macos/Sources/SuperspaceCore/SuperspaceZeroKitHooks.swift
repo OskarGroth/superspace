@@ -257,6 +257,8 @@ public final class SuperspaceCompositorExtension {
     public private(set) var lastBackdropTextureSizePx: (Int, Int) = (0, 0)
     /// True when the half-res sharp `.fold`/`.horizon` backdrop texture cache currently holds an allocated texture.
     public private(set) var hasAllocatedSharpBackdropTexture: Bool = false
+    /// Pixel dimensions of the lazily allocated 1/8-res `R8Unorm` content cloud mask, if allocated.
+    public private(set) var contentCloudMaskSizePx: (width: Int, height: Int)? = nil
     private var backdropCacheGeneration: UInt64 = 0
     private var backdropCacheValid: Bool = false
     private var backdropBlurCompletedValid: Bool = false
@@ -428,6 +430,7 @@ public final class SuperspaceCompositorExtension {
         cloud32ndTexCache.clear()
         cloudMaskACache.clear()
         cloudMaskBCache.clear()
+        contentCloudMaskSizePx = nil
         extensionBucketPx = (0, 0)
         extensionBucketFormat = .invalid
         lastBackdropRenderTime = -10.0
@@ -888,6 +891,7 @@ public final class SuperspaceCompositorExtension {
               let maskB = cloudMaskBCache.scratchTexture(device: dev, width: mw, height: mh, pixelFormat: .r8Unorm, label: "SSCloudMaskB") else {
             return 0
         }
+        contentCloudMaskSizePx = (maskA.width, maskA.height)
         hasAllocatedScratchTextures = true
 
         // Rasterize semantic cloud regions into 1/8-res R8Unorm mask with `.max` blending + 4-pass wide Kawase.
@@ -988,8 +992,11 @@ public final class SuperspaceCompositorExtension {
             enc.endEncoding()
             return 0
         }
-        enc.setViewport(MTLViewport(originX: 0, originY: 0, width: Double(pxW), height: Double(pxH), znear: 0, zfar: 1))
-        enc.setScissorRect(MTLScissorRect(x: 0, y: 0, width: pxW, height: pxH))
+        let targetTex = compositeTex ?? passCtx.activeTargetTexture
+        let clampedW = max(1, min(pxW, targetTex.width))
+        let clampedH = max(1, min(pxH, targetTex.height))
+        enc.setViewport(MTLViewport(originX: 0, originY: 0, width: Double(clampedW), height: Double(clampedH), znear: 0, zfar: 1))
+        enc.setScissorRect(MTLScissorRect(x: 0, y: 0, width: clampedW, height: clampedH))
 
         var draws = 0
         func drawArtifactQuad(rectPx: SIMD4<Float>, radiusPx: Float, sceneMode: Float, texture: MTLTexture?) {
@@ -1334,8 +1341,10 @@ public final class SuperspaceCompositorExtension {
         }
         let rpd = passCtx.makeLoadRenderPassDescriptor()
         guard let enc = passCtx.commandBuffer.makeRenderCommandEncoder(descriptor: rpd) else { return 0 }
-        enc.setViewport(MTLViewport(originX: 0, originY: 0, width: Double(pxW), height: Double(pxH), znear: 0, zfar: 1))
-        enc.setScissorRect(MTLScissorRect(x: 0, y: 0, width: pxW, height: pxH))
+        let clampedW = max(1, min(pxW, passCtx.activeTargetTexture.width))
+        let clampedH = max(1, min(pxH, passCtx.activeTargetTexture.height))
+        enc.setViewport(MTLViewport(originX: 0, originY: 0, width: Double(clampedW), height: Double(clampedH), znear: 0, zfar: 1))
+        enc.setScissorRect(MTLScissorRect(x: 0, y: 0, width: clampedW, height: clampedH))
         enc.setRenderPipelineState(pso)
         let sScale = sceneUVScale ?? uvScale
         var passU = HookUIPassUniformsGPU(

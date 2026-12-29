@@ -15275,7 +15275,7 @@ final class SuperspaceCoreTests: XCTestCase {
             return
         }
         XCTAssertEqual(renderer.contentCloudMaskSizePx?.width, 160)
-        XCTAssertEqual(renderer.contentCloudMaskSizePx?.height, 100)
+        XCTAssertEqual(renderer.contentCloudMaskSizePx?.height, 128)
 
         let cloudBytes = readBGRA(cloudTex)
 
@@ -15296,11 +15296,17 @@ final class SuperspaceCoreTests: XCTestCase {
 
         // Sample soft-cloud optical mist inside/around the registered region (x=140..540px, y=140..420px)
         let cloudRegionDiff = meanAbsDiff(x0: 140, y0: 140, x1: 540, y1: 420)
+        // Confirm the un-registered hover pill itself (x=840..1200px, y=560..624px) ACTUALLY rendered on the GPU
+        let hoverPillBodyDiff = meanAbsDiff(x0: 860, y0: 568, x1: 1180, y1: 616)
         // Sample empty space directly above the un-registered hover pill (x=860..1180px, y=510..540px)
         let hoverHaloDiff = meanAbsDiff(x0: 860, y0: 510, x1: 1180, y1: 540)
         XCTAssertGreaterThan(
             cloudRegionDiff, 0.20,
             "Unified content-column mist must visibly defocus sharp Fold backdrop inside registered cloud region"
+        )
+        XCTAssertGreaterThan(
+            hoverPillBodyDiff, 2.0,
+            "Synthetic hover pill must genuinely render on the GPU so the zero-halo check above it is meaningful"
         )
         XCTAssertLessThan(
             hoverHaloDiff, 0.05,
@@ -15322,7 +15328,7 @@ final class SuperspaceCoreTests: XCTestCase {
         )
         XCTAssertNotNil(darkTex)
         XCTAssertEqual(renderer.contentCloudMaskSizePx?.width, 320)
-        XCTAssertEqual(renderer.contentCloudMaskSizePx?.height, 200)
+        XCTAssertEqual(renderer.contentCloudMaskSizePx?.height, 224)
         for layer in renderer.ctx.layerUI {
             XCTAssertFalse(
                 layer.contains(where: { Int($0.params0.z.rounded()) == 5 }),
@@ -15354,8 +15360,18 @@ final class SuperspaceCoreTests: XCTestCase {
             captureToPNGPath: lightProofPath
         )
         XCTAssertNotNil(lightTex)
-        XCTAssertEqual(renderer.contentCloudMaskSizePx?.width, 240)
-        XCTAssertEqual(renderer.contentCloudMaskSizePx?.height, 160)
+        // Resize within 512px hysteresis reuses 256px-bucketed 1/8-res mask (320x224); trim + smaller viewport shrinks cleanly.
+        XCTAssertEqual(renderer.contentCloudMaskSizePx?.width, 320)
+        XCTAssertEqual(renderer.contentCloudMaskSizePx?.height, 224)
+        renderer.trimOversizedTargets(currentPxW: 800, currentPxH: 600)
+        let smallTex = renderer.renderToTexture(
+            state: demoState,
+            sizePt: CGSize(width: 400, height: 300),
+            backingScale: 2.0
+        )
+        XCTAssertNotNil(smallTex)
+        XCTAssertEqual(renderer.contentCloudMaskSizePx?.width, 128)
+        XCTAssertEqual(renderer.contentCloudMaskSizePx?.height, 96)
     }
 
     func testColdLaunchDoesNotBounceHeroOrbBeforeInitialSessionsArrive() throws {

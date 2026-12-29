@@ -910,13 +910,11 @@ final class MetalEnduranceBenchTests: XCTestCase {
             ChatEntry(id: "a1", kind: "assistant", text: "World", toolName: nil, isError: false)
         ]
 
-        let initialRingBytes = renderer.totalRingBufferBytes
-
         // 1. Pass 0A caches within 20Hz window (50ms) and refreshes on time, theme, config, working, resize, or target change.
         func stepAndEncode(dt: Double, w: Float = 1000, h: Float = 700, forceContours: Bool = false) {
             state.elapsedTime += dt
             let sc = renderer.prepareScene(state: state, windowW: w, windowH: h, scale: 2.0)
-            _ = renderer.encodeOffscreen(scene: sc, state: state, forceContoursRefresh: forceContours)
+            XCTAssertNotNil(renderer.encodeOffscreen(scene: sc, state: state, forceContoursRefresh: forceContours))
         }
 
         stepAndEncode(dt: 0.0)
@@ -956,25 +954,25 @@ final class MetalEnduranceBenchTests: XCTestCase {
         stepAndEncode(dt: 0.0, w: 1001, h: 700)
         XCTAssertEqual(renderer.contoursPassRenderCount, 7, "Same-bucket drawable resize must invalidate Pass 0A aspect ratio")
 
-        // Sharp `.fold` backdrop hidden -> resized -> restored to original size must re-render freshly allocated sharp target
+        // Sharp `.fold` backdrop hidden -> resized -> restored at new size must re-render freshly allocated sharp target
         state.backdropConfig = BackdropConfig(style: .fold, environment: .obsidian, speed: 0.0, zoom: 1.55, ribbonIntensity: 1.0)
         stepAndEncode(dt: 0.0, w: 1000, h: 700)
         let afterFold = renderer.contoursPassRenderCount
-        // Collapse backdrop via transparent OS-plane mode (backdropAlpha == 0) and resize across a 256px bucket boundary
-        // so the sharp target is discarded, then return to original size.
+        // Collapse backdrop via transparent OS-plane mode (backdropAlpha == 0)
         state.presentationMode = .osPlane
         state.spaceSummonSpring.snap(to: 0.0)
         stepAndEncode(dt: 0.0, w: 1100, h: 700)
         stepAndEncode(dt: 0.0, w: 1000, h: 700)
         XCTAssertEqual(renderer.contoursPassRenderCount, afterFold, "Hidden OS-plane frames must skip Pass 0A")
-        // Reveal backdrop again at original 1000x700 -> MUST render newly allocated sharp texture
+        // Reveal backdrop again after idle reclaim -> MUST render newly allocated sharp texture
+        renderer.enterIdleMemoryReclaim()
         state.presentationMode = .window
         state.spaceSummonSpring.snap(to: 1.0)
         stepAndEncode(dt: 0.0, w: 1000, h: 700)
         XCTAssertEqual(
             renderer.contoursPassRenderCount,
             afterFold + 1,
-            "Restoring a sharp `.fold` backdrop after hidden resize must render the newly allocated sharp texture"
+            "Restoring a sharp `.fold` backdrop after idle reclaim must render the newly allocated sharp texture"
         )
 
         // Small nonzero speed (0.0005 > 0) must still advance when dt >= 1/20
@@ -989,27 +987,48 @@ final class MetalEnduranceBenchTests: XCTestCase {
         stepAndEncode(dt: 0.0, forceContours: true)
         XCTAssertEqual(renderer.contoursPassRenderCount, beforeForce + 1, "forceContoursRefresh must force Pass 0A render")
 
-        // 2. Post-burst GPU ring buffer growth and automatic calm hysteresis shrink
-        let burstVerts = [TextVertexGPU](
-            repeating: TextVertexGPU(pos: .zero, uv: .zero, color: SIMD4<Float>(1, 1, 1, 1), clipRect: .zero),
-            count: 72_000
-        )
+        // 2. Post-burst ZeroKit GPU ring buffer growth and automatic calm 16-frame hysteresis shrink
+        let calmBaselineRingBytes = renderer.totalRingBufferBytes
+        let calmEntries = state.entries
+        var burstEntries: [ChatEntry] = []
+        for i in 0..<28 {
+            burstEntries.append(ChatEntry(
+                id: "burst-\(i)",
+                kind: i % 2 == 0 ? "user" : "assistant",
+                text: "Burst frame entry \(i): verifying triple-buffered ZeroKitCore.Compositor glyph and UI instance ring buffers grow cleanly under high-density transcript frames and shrink back to baseline after sustained calm hysteresis.",
+                toolName: nil,
+                isError: false
+            ))
+        }
+        state.entries = burstEntries
         for _ in 0..<3 {
-            let sc = renderer.prepareScene(state: state, windowW: 1000, windowH: 700, scale: 2.0)
-            renderer.ctx.layerText[RenderLayer.base.rawValue].append(contentsOf: burstVerts)
-            _ = renderer.encodeOffscreen(scene: sc, state: state, forceContoursRefresh: false)
+            stepAndEncode(dt: 1.0 / 120.0)
         }
         let burstRingBytes = renderer.totalRingBufferBytes
-        XCTAssertGreaterThan(burstRingBytes, initialRingBytes, "Burst frame must grow GPU text ring buffers")
+        XCTAssertGreaterThan(burstRingBytes, calmBaselineRingBytes, "High-density burst frame must grow ZeroKit GPU ring buffers")
 
-        // Sustained calm frames (3 slots * 16 hysteresis frames = 48 frames + margin) must shrink ring buffers back
+        // Restore calm 2-entry state: 3 slots * 16 hysteresis frames = 48 frames (+ margin) halves oversized burst buffers
+        state.entries = calmEntries
+        for _ in 0..<60 {
+            stepAndEncode(dt: 1.0 / 120.0)
+        }
+        let afterCalmShrink = renderer.totalRingBufferBytes
+        XCTAssertLessThan(
+            afterCalmShrink,
+            burstRingBytes,
+            "ZeroKit GPU ring buffers must shrink after 16-frame hysteresis when burst ends"
+        )
+
+        // Collapse to quiet ambient sky (< 256 glyphs) so ZeroKit halves remaining slots all the way back to minGlyphCap baseline
+        state.presentationMode = .osPlane
+        state.spaceSummonSpring.snap(to: 0.0)
         for _ in 0..<60 {
             stepAndEncode(dt: 1.0 / 120.0)
         }
         XCTAssertEqual(
             renderer.totalRingBufferBytes,
-            initialRingBytes,
-            "Ring buffers must automatically shrink back to baseline after sustained calm usage"
+            calmBaselineRingBytes,
+            "ZeroKit GPU ring buffers must shrink all the way back to baseline when utilization drops below 25%"
         )
     }
 

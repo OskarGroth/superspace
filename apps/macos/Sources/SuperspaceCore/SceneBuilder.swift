@@ -36,8 +36,8 @@ public enum SceneBuilder {
     ) -> RenderScene {
         let W = max(1, windowW)
         let H = max(1, windowH)
-        let pxW = max(4, Int((CGFloat(W) * CGFloat(scale)).rounded()))
-        let pxH = max(4, Int((CGFloat(H) * CGFloat(scale)).rounded()))
+        let pxW = max(4, Int((W * scale).rounded()))
+        let pxH = max(4, Int((H * scale).rounded()))
         let light = Float(clamp01(state.themeSpring.position))
         let expClamped = Float(clamp01(state.expansionSpring.position))
         let summonRaw = (state.presentationMode == .osPlane) ? Float(clamp01(state.spaceSummonSpring.position)) : 1.0

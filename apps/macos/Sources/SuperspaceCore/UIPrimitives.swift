@@ -804,44 +804,27 @@ public enum UIPrimitives {
         let effOpacity = isEnabled ? opacity : opacity * 0.55
 
         if usedZeroKitNative {
-            ctx.addLegacyOnlySolidRect(
-                x: x, y: y, w: w, h: h,
-                radius: radius,
-                fill: trackFill,
-                border: .zero,
-                borderWidth: 0,
-                opacity: effOpacity,
-                clipPx: clipPx
-            )
-            ctx.addLegacyOnlySolidRect(
-                x: knobX, y: knobY, w: knobSize, h: knobSize,
-                radius: knobSize * 0.5,
-                fill: knobFill,
-                border: .zero,
-                borderWidth: 0,
-                opacity: effOpacity,
-                clipPx: clipPx
-            )
-        } else {
-            ctx.addSolidRect(
-                x: x, y: y, w: w, h: h,
-                radius: radius,
-                fill: trackFill,
-                border: .zero,
-                borderWidth: 0,
-                opacity: effOpacity,
-                clipPx: clipPx
-            )
-            ctx.addSolidRect(
-                x: knobX, y: knobY, w: knobSize, h: knobSize,
-                radius: knobSize * 0.5,
-                fill: knobFill,
-                border: .zero,
-                borderWidth: 0,
-                opacity: effOpacity,
-                clipPx: clipPx
-            )
+            return switchRect
         }
+
+        ctx.addSolidRect(
+            x: x, y: y, w: w, h: h,
+            radius: radius,
+            fill: trackFill,
+            border: .zero,
+            borderWidth: 0,
+            opacity: effOpacity,
+            clipPx: clipPx
+        )
+        ctx.addSolidRect(
+            x: knobX, y: knobY, w: knobSize, h: knobSize,
+            radius: knobSize * 0.5,
+            fill: knobFill,
+            border: .zero,
+            borderWidth: 0,
+            opacity: effOpacity,
+            clipPx: clipPx
+        )
 
         return switchRect
     }
@@ -874,13 +857,6 @@ public enum UIPrimitives {
                 opacity: opacity,
                 clipPt: ctx.zeroKitClipPt(fromPx: clipPx),
                 layer: ctx.activeZeroKitLayer
-            )
-            ctx.addLegacyOnlySolidRect(
-                x: dotX, y: dotY, w: dotSz, h: dotSz,
-                radius: dotSz * 0.5,
-                fill: resolvedColor,
-                opacity: opacity * pulse,
-                clipPx: clipPx
             )
         } else {
             ctx.addSolidRect(
@@ -928,22 +904,6 @@ public enum UIPrimitives {
                 clipPt: ctx.zeroKitClipPt(fromPx: clipPx),
                 layer: ctx.activeZeroKitLayer
             )
-            ctx.addLegacyOnlySolidRect(
-                x: x, y: y, w: w, h: h,
-                radius: h * 0.5,
-                fill: trackFill,
-                opacity: opacity,
-                clipPx: clipPx
-            )
-            if fillW > 0 {
-                ctx.addLegacyOnlySolidRect(
-                    x: x, y: y, w: fillW, h: h,
-                    radius: h * 0.5,
-                    fill: activeFill,
-                    opacity: opacity,
-                    clipPx: clipPx
-                )
-            }
         } else {
             ctx.addSolidRect(
                 x: x, y: y, w: w, h: h,

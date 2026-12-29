@@ -107,8 +107,6 @@ enum AgentInspectCLI {
         let sceneName = (argValue("--scene", in: args) ?? "split").lowercased()
         let isLightInitial = args.contains("--light")
         let assertInvariants = args.contains("--assert-invariants")
-        let forceZeroKitCompositor = args.contains("--zerokit-compositor")
-        let forceLegacyCompositor = args.contains("--legacy-compositor")
         let screenshotPath = argValue("--screenshot", in: args)
         let actionsJSON = argValue("--actions", in: args)
         let includeAXTree = !args.contains("--no-ax")
@@ -166,11 +164,6 @@ enum AgentInspectCLI {
         let view = try MetalWorkspaceView(frame: win.contentLayoutRect, device: device, state: state, client: client)
         view.inHarnessMode = true
         view.suppressOverlayComposer = true
-        if forceLegacyCompositor {
-            view.renderer.useZeroKitCompositor = false
-        } else if forceZeroKitCompositor {
-            view.renderer.useZeroKitCompositor = true
-        }
         // Strictly isolate preferences and external host side-effects before attaching or seeding.
         let inertHostDelegate = InertInspectHostDelegate()
         view.controller.preferencesURL = AppPreferences.preferencesFileURL(stateDir: tempStateDir.path)
@@ -711,7 +704,7 @@ enum AgentInspectCLI {
 
         var payload: [String: Any] = [
             "scene": sceneName,
-            "compositor": view.renderer.isZeroKitCompositorActive ? "zerokit" : "legacy",
+            "compositor": "zerokit",
             "theme": state.lightModeTarget ? "light_opal" : "dark_obsidian",
             "viewportPt": ["w": Double(vpW), "h": Double(vpH)],
             "scale": Double(scale),

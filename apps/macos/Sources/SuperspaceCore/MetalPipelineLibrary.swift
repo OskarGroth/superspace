@@ -432,13 +432,6 @@ public final class MetalPipelineLibrary: @unchecked Sendable {
         return pipelinesByKey.count
     }
 
-    public var contoursPipeline: MTLRenderPipelineState {
-        lazyPipeline(key: "contours", vertex: "fullscreenVertex", fragment: "contoursFragment", blending: false)
-    }
-    public var artifactPipeline: MTLRenderPipelineState {
-        lazyPipeline(key: "artifact", vertex: "artifactVertex", fragment: "artifactSceneFragment", blending: true)
-    }
-
     /// Returns a lazily-compiled, binary-archive-cached pipeline state for the requested shader functions
     /// and target pixel format (`.bgra8Unorm` SDR or `.rgba16Float` XDR/EDR) for ZeroKit `CompositorRenderHooks`.
     /// Set `constantAlphaBlend = true` to modulate opaque fragment output via `MTLRenderCommandEncoder.setBlendColor(alpha:)`.
@@ -461,45 +454,14 @@ public final class MetalPipelineLibrary: @unchecked Sendable {
             blendPreset: preset
         )
     }
-    public var artifactTexturePipeline: MTLRenderPipelineState {
-        lazyPipeline(key: "artifactTexture", vertex: "artifactVertex", fragment: "artifactTextureFragment", blending: true)
-    }
-    public var kawaseDownPipeline: MTLRenderPipelineState {
-        lazyPipeline(key: "kawaseDown", vertex: "fullscreenVertex", fragment: "kawaseDownFragment", blending: false)
-    }
-    public var kawaseUpPipeline: MTLRenderPipelineState {
-        lazyPipeline(key: "kawaseUp", vertex: "fullscreenVertex", fragment: "kawaseUpFragment", blending: false)
-    }
-    public var appleBlurCopyPipeline: MTLRenderPipelineState {
-        lazyPipeline(key: "appleBlurCopy", vertex: "fullscreenVertex", fragment: "appleBlurCopyFragment", pixelFormat: .rgba16Float, blending: false)
-    }
-    public var appleBlurDownsamplePipeline: MTLRenderPipelineState {
-        lazyPipeline(key: "appleBlurDownsample", vertex: "fullscreenVertex", fragment: "appleBlurDownsampleFragment", pixelFormat: .rgba16Float, blending: false)
-    }
-    public var scrollEdgePocketPipeline: MTLRenderPipelineState {
-        lazyPipeline(key: "scrollEdgePocket", vertex: "fullscreenVertex", fragment: "scrollEdgePocketFragment", blending: true)
-    }
     public var cloudMaskRegionPipeline: MTLRenderPipelineState {
         lazyPipeline(key: "cloudMaskRegion", vertex: "cloudMaskRegionVertex", fragment: "cloudMaskRegionFragment", pixelFormat: .r8Unorm, blending: true, maxBlend: true)
     }
     public var cloudMaskBlurPipeline: MTLRenderPipelineState {
         lazyPipeline(key: "cloudMaskBlur", vertex: "fullscreenVertex", fragment: "cloudMaskBlurFragment", pixelFormat: .r8Unorm, blending: false)
     }
-    public var contentCloudCompositePipeline: MTLRenderPipelineState {
-        lazyPipeline(key: "contentCloudComposite", vertex: "fullscreenVertex", fragment: "contentCloudCompositeFragment", blending: true)
-    }
-    public var blitPipeline: MTLRenderPipelineState {
-        lazyPipeline(key: "blit", vertex: "fullscreenVertex", fragment: "blitSceneFragment", blending: true)
-    }
     public var uiPipeline: MTLRenderPipelineState {
         lazyPipeline(key: "ui", vertex: "uiSurfaceVertex", fragment: "uiSurfaceFragment", blending: true)
-    }
-    /// Lean specialized zero-texture PSO for Mode 0 solid/translucent/border UI batches (ZeroKit v0.4.0).
-    public var uiSolidPipeline: MTLRenderPipelineState {
-        lazyPipeline(key: "uiSolid", vertex: "uiSurfaceVertex", fragment: "uiSolidFragment", blending: true)
-    }
-    public var textPipeline: MTLRenderPipelineState {
-        lazyPipeline(key: "text", vertex: "textVertex", fragment: "textFragment", blending: true)
     }
     public var textVibrantLighterPipeline: MTLRenderPipelineState {
         lazyPipeline(key: "textVibrantLighter", vertex: "textVertex", fragment: "textFragment", blending: true, blendPreset: .plusLighter)
