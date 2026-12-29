@@ -18,7 +18,7 @@ public enum SuperspaceZeroKitTheme {
         displayName: "Superspace Obsidian / Opal",
         radiusScale: 0.96,
         glassStrength: 0.92,
-        darkPalette: ZeroKitPalette(
+        darkPalette: ColorPalette(
             isLight: false,
             light: 0,
             canvasBg:        SIMD4<Float>(0.035, 0.037, 0.043, 1.0),
@@ -38,7 +38,7 @@ public enum SuperspaceZeroKitTheme {
             glassTint:       SIMD4<Float>(0.065, 0.070, 0.082, 0.54),
             glassBorder:     SIMD4<Float>(1.0, 1.0, 1.0, 0.16)
         ),
-        lightPalette: ZeroKitPalette(
+        lightPalette: ColorPalette(
             isLight: true,
             light: 1,
             canvasBg:        SIMD4<Float>(0.958, 0.956, 0.952, 1.0),

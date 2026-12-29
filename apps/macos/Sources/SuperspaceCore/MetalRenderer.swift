@@ -5,6 +5,7 @@ import QuartzCore
 import CoreGraphics
 import ImageIO
 import UniformTypeIdentifiers
+@_spi(ZeroKitGPU) @_spi(ZeroKitGPU) import ZeroKitCore
 import simd
 
 // MARK: - High-Efficiency 120Hz Metal Compositor (Strictly Read-Only GPU Encoder)
@@ -67,8 +68,136 @@ public final class MetalRenderer {
     public let timingRing = FrameTimingRing(capacity: 128)
     /// Routes contiguous Mode 0 solid/border UI batches through the lean zero-texture `uiSolidPipeline` PSO (ZeroKit v0.4.0).
     public var allowFastSolidUIPath: Bool = true
+    /// Enables Backdrop-style rendering through `ZeroKitCore.Compositor` + `SuperspaceCompositorExtension`
+    /// (`hooks.background`, `hooks.preGlass`, `hooks.postGlass`) + `ZeroKitUI` controls.
+    /// Opt-in via property, `SUPERSPACE_ZEROKIT_COMPOSITOR=1`, or `--agent-inspect --zerokit-compositor`.
+    public var useZeroKitCompositor: Bool = (ProcessInfo.processInfo.environment["SUPERSPACE_ZEROKIT_COMPOSITOR"] == "1")
     /// Number of Mode 0 fast-path solid draw calls encoded in the most recent frame (diagnostic/test telemetry).
     public private(set) var lastSolidFastPathDrawCount: Int = 0
+    /// Exposed for convergence verification & diagnostics when `useZeroKitCompositor` is active.
+    public private(set) var zeroKitCompositor: ZeroKitCore.Compositor? = nil
+    public private(set) var zeroKitExtension: SuperspaceCompositorExtension? = nil
+    /// Deadlock-free completion slot stored in `pendingZeroKitCompletionSlots`.
+    /// Has NO `deinit` side effects, so releasing or pruning slots while holding `zeroKitTimingLock`
+    /// can NEVER re-enter `zeroKitTimingLock`.
+    internal final class ZeroKitCompletionSlot: @unchecked Sendable {
+        private let lock = NSLock()
+        private var armed: Bool = false
+        private var completed: Bool = false
+        private var timingToken: FrameTimingSlotToken? = nil
+        private weak var owner: MetalRenderer? = nil
+
+        func arm(owner: MetalRenderer, timingToken: FrameTimingSlotToken) {
+            lock.lock()
+            self.owner = owner
+            self.timingToken = timingToken
+            self.armed = true
+            self.completed = false
+            lock.unlock()
+        }
+
+        func complete(gpuMs: Double, valid: Bool, recordGpuMetric: Bool = true) {
+            lock.lock()
+            guard armed && !completed else {
+                lock.unlock()
+                return
+            }
+            completed = true
+            let ownerRef = owner
+            let token = timingToken
+            owner = nil
+            timingToken = nil
+            lock.unlock()
+            ownerRef?.finishZeroKitSubmission(slot: self, token: token, gpuMs: gpuMs, valid: valid, recordGpuMetric: recordGpuMetric)
+        }
+
+        func cancelBeforeSubmission() {
+            complete(gpuMs: 0, valid: false, recordGpuMetric: false)
+        }
+    }
+
+    /// Separate lifetime lease attached strictly to `ZeroKitCore.RenderContext.retainedFrameRefs`
+    /// (and `pendingZeroKitLease` prior to encode). NEVER stored in `pendingZeroKitCompletionSlots`,
+    /// guaranteeing `deinit` can only fire outside `zeroKitTimingLock` (when Metal finishes
+    /// `cmdBuf.addCompletedHandler` without calling `onGpuCompleted`, or on abort).
+    internal final class ZeroKitCompletionLease: @unchecked Sendable {
+        let slot: ZeroKitCompletionSlot
+        private let lock = NSLock()
+        private var retainedCompositor: ZeroKitCore.Compositor? = nil
+
+        init(slot: ZeroKitCompletionSlot) {
+            self.slot = slot
+        }
+
+        /// Retains `compositor` until the in-flight GPU command buffer completes so renderer teardown
+        /// cannot deinitialize the last compositor and mark ZeroKit's shared atlas `.volatile` mid-frame.
+        func retainCompositor(_ compositor: ZeroKitCore.Compositor) {
+            lock.lock()
+            retainedCompositor = compositor
+            lock.unlock()
+        }
+
+        func releaseRetainedCompositor() {
+            lock.lock()
+            let comp = retainedCompositor
+            retainedCompositor = nil
+            lock.unlock()
+            _ = comp
+        }
+
+        deinit {
+            slot.complete(gpuMs: 0, valid: false, recordGpuMetric: true)
+            releaseRetainedCompositor()
+        }
+    }
+
+    private var zeroKitContext: ZeroKitCore.RenderContext? = nil
+    private var lastZeroKitScene: ZeroKitCore.RenderScene? = nil
+    private var pendingZeroKitLease: ZeroKitCompletionLease? = nil
+    private var didUseZeroKitOffscreenCapture: Bool = false
+    private let zeroKitTimingLock = NSLock()
+    private var pendingZeroKitCompletionSlots: [ZeroKitCompletionSlot] = []
+    /// Diagnostic count of armed in-flight ZeroKit GPU completion slots (for deterministic unit tests).
+    internal var pendingZeroKitCompletionBoxCount: Int {
+        zeroKitTimingLock.lock()
+        let count = pendingZeroKitCompletionSlots.count
+        zeroKitTimingLock.unlock()
+        return count
+    }
+    /// Diagnostic count of active in-flight GPU frames across legacy & ZeroKit submissions.
+    internal var currentInflightGPUFrames: Int {
+        gpuMetricsLock.lock()
+        let count = inflightGPUFrames
+        gpuMetricsLock.unlock()
+        return count
+    }
+    /// Number of `ZeroKitCore.Compositor` frames encoded (diagnostic/test telemetry).
+    public private(set) var zeroKitEncodedFrameCount: Int = 0
+    /// True strictly when `useZeroKitCompositor` is enabled AND `ZeroKitCore.Compositor` initialized cleanly.
+    public var isZeroKitCompositorActive: Bool {
+        useZeroKitCompositor && zeroKitCompositor != nil
+    }
+    /// Active glyph atlas reset count for the currently executing compositor engine.
+    public var activeAtlasResetCount: Int {
+        if isZeroKitCompositorActive, let zkAtlas = zeroKitCompositor?.atlas {
+            return zkAtlas.resetCount
+        }
+        return Int(atlas.resetCount)
+    }
+    /// Active cached glyph count for the currently executing compositor engine.
+    public var activeCachedGlyphCount: Int {
+        if isZeroKitCompositorActive, let zkAtlas = zeroKitCompositor?.atlas {
+            return zkAtlas.cachedGlyphCount
+        }
+        return atlas.cachedGlyphCount
+    }
+    /// Active GPU staging ring buffer byte footprint for the currently executing compositor engine.
+    public var activeRingBufferBytes: Int {
+        if isZeroKitCompositorActive, let zkComp = zeroKitCompositor {
+            return zkComp.lastMetrics.ringBufferBytes
+        }
+        return totalRingBufferBytes
+    }
     public private(set) var targetAllocationCount: Int = 0
     public var precompiledMetallibLoaded: Bool { pipelines.precompiledMetallibLoaded }
     public var psoArchiveLoadedFromDisk: Bool { pipelines.psoArchiveLoadedFromDisk }
@@ -257,8 +386,74 @@ public final class MetalRenderer {
         applyVolatileReclaimNow()
     }
 
+    private func releasePendingZeroKitScene() {
+        pendingZeroKitLease = nil
+        zeroKitContext?.releaseFrameResources()
+        lastZeroKitScene = nil
+        ctx.zeroKitBaseOrbJobs.removeAll(keepingCapacity: false)
+        ctx.zeroKitOverlayOrbJobs.removeAll(keepingCapacity: false)
+    }
+
+    private func finishZeroKitSubmission(
+        slot: ZeroKitCompletionSlot,
+        token: FrameTimingSlotToken?,
+        gpuMs: Double,
+        valid: Bool,
+        recordGpuMetric: Bool
+    ) {
+        zeroKitTimingLock.lock()
+        pendingZeroKitCompletionSlots.removeAll { $0 === slot }
+        zeroKitTimingLock.unlock()
+
+        if valid, let token, gpuMs > 0 && gpuMs.isFinite {
+            timingRing.recordCompletedGpu(token: token, gpuMs: gpuMs)
+        }
+
+        var deferredGen: UInt64? = nil
+        gpuMetricsLock.lock()
+        if recordGpuMetric {
+            _lastGpuExecMs = valid ? gpuMs : 0
+            _lastGpuTimingValid = valid
+        }
+        inflightGPUFrames = max(0, inflightGPUFrames - 1)
+        if inflightGPUFrames == 0 && pendingVolatileReclaim {
+            pendingVolatileReclaim = false
+            deferredGen = reclaimGeneration
+        }
+        gpuMetricsLock.unlock()
+
+        if let gen = deferredGen {
+            DispatchQueue.main.async { [weak self] in
+                self?.completeDeferredIdleReclaimIfCurrent(generation: gen)
+            }
+        }
+        if valid, let gpuCb = self.onGpuCompleted {
+            DispatchQueue.main.async {
+                gpuCb(gpuMs)
+            }
+        }
+    }
+
+    /// Internal helper used by deterministic tests to register an armed completion lease matching `encode(...)`.
+    internal func debugArmZeroKitCompletionBoxForTest() -> ZeroKitCompletionLease {
+        let slot = ZeroKitCompletionSlot()
+        let lease = ZeroKitCompletionLease(slot: slot)
+        let token = timingRing.beginFrameSlot(cpuMs: 0, drawableWaitMs: 0)
+        slot.arm(owner: self, timingToken: token)
+        zeroKitTimingLock.lock()
+        pendingZeroKitCompletionSlots.append(slot)
+        zeroKitTimingLock.unlock()
+        gpuMetricsLock.lock()
+        inflightGPUFrames += 1
+        pendingVolatileReclaim = false
+        reclaimGeneration &+= 1
+        gpuMetricsLock.unlock()
+        return lease
+    }
+
     private func applyVolatileReclaimNow() {
         captureTex = nil
+        releasePendingZeroKitScene()
         if !offscreenTargetsVolatile {
             _ = sceneTex?.setPurgeableState(.volatile)
             _ = contoursHalfTex?.setPurgeableState(.volatile)
@@ -273,6 +468,14 @@ public final class MetalRenderer {
             offscreenTargetsVolatile = true
         }
         atlas.setIdlePurgeable(true)
+        zeroKitExtension?.enterIdleMemoryReclaim()
+        if didUseZeroKitOffscreenCapture {
+            // ZeroKit's `enterIdleMemoryReclaim` leaves `cachedOffscreenDstTex` allocated; explicitly release
+            // offscreen capture targets when idle after any offscreen capture so ~32 MiB isn't pinned.
+            zeroKitCompositor?.releaseOffscreenTargets()
+            didUseZeroKitOffscreenCapture = false
+        }
+        zeroKitCompositor?.enterIdleMemoryReclaim()
         idlePurgeCount += 1
         DispatchQueue.global(qos: .utility).async {
             malloc_zone_pressure_relief(nil, 0)
@@ -305,7 +508,73 @@ public final class MetalRenderer {
             }
         }
         let atlasPurged = atlas.setIdlePurgeable(false)
-        return anyPurged || atlasPurged
+        let zkPurged = zeroKitCompositor?.wakeFromIdleMemoryReclaim() ?? false
+        return anyPurged || atlasPurged || zkPurged
+    }
+
+    /// Returns ZeroKit's shared FIFO `MTLCommandQueue` for `device` (falling back to `device.makeCommandQueue()`),
+    /// ensuring Chromium OSR blits, SwiftUI preview blits, legacy `MetalRenderer`, and `ZeroKitCore.Compositor`
+    /// all serialize cleanly on ONE command queue with zero cross-queue texture overwrite hazards.
+    public static func preferredCommandQueue(for device: MTLDevice) -> MTLCommandQueue? {
+        if let shared = try? CompositorSharedResources.shared(for: device) {
+            return shared.commandQueue
+        }
+        return device.makeCommandQueue()
+    }
+
+    private static func adaptSymbolRasterizer(
+        _ rasterizer: SuperspaceCore.SymbolRasterizer?
+    ) -> ZeroKitCore.SymbolRasterizer? {
+        guard let rasterizer else { return nil }
+        return { name, pointSize, zkRole, scale in
+            let ssRole: SuperspaceCore.FontRole = {
+                switch zkRole {
+                case .regular, .serifRegular: return .regular
+                case .medium, .serifMedium: return .medium
+                case .semibold, .serifSemibold: return .semibold
+                case .bold, .heavy, .serifBold: return .bold
+                case .italic: return .italic
+                case .mono: return .mono
+                case .monoMedium: return .monoMedium
+                }
+            }()
+            return rasterizer(name, pointSize, ssRole, scale)
+        }
+    }
+
+    private func syncZeroKitSymbolRasterizer(_ rasterizer: SuperspaceCore.SymbolRasterizer?) {
+        zeroKitCompositor?.atlas.symbolRasterizer = Self.adaptSymbolRasterizer(rasterizer)
+    }
+
+    private func ensureZeroKitEngine() -> (compositor: ZeroKitCore.Compositor, ctx: ZeroKitCore.RenderContext, ext: SuperspaceCompositorExtension)? {
+        if let comp = zeroKitCompositor, let zkCtx = zeroKitContext, let ext = zeroKitExtension {
+            return (comp, zkCtx, ext)
+        }
+        let adaptedRasterizer = Self.adaptSymbolRasterizer(atlas.symbolRasterizer)
+        guard let comp = try? ZeroKitCore.Compositor(device: device, symbolRasterizer: adaptedRasterizer),
+              let ext = try? SuperspaceCompositorExtension(pipelines: pipelines) else {
+            return nil
+        }
+        if let adaptedRasterizer {
+            comp.atlas.symbolRasterizer = adaptedRasterizer
+        }
+        ext.attach(to: comp)
+        comp.onGpuCompleted = { [weak self] gpuMs in
+            guard let self else { return }
+            self.zeroKitTimingLock.lock()
+            let slot = self.pendingZeroKitCompletionSlots.first
+            self.zeroKitTimingLock.unlock()
+            let valid = (gpuMs > 0 && gpuMs.isFinite)
+            if let slot {
+                slot.complete(gpuMs: gpuMs, valid: valid, recordGpuMetric: true)
+            }
+        }
+        let zkCtx = ZeroKitCore.RenderContext(atlas: comp.atlas)
+        zkCtx.theme = SuperspaceZeroKitTheme.obsidianOpal
+        self.zeroKitCompositor = comp
+        self.zeroKitContext = zkCtx
+        self.zeroKitExtension = ext
+        return (comp, zkCtx, ext)
     }
 
     private let displayP3ColorSpace: CGColorSpace = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
@@ -322,7 +591,7 @@ public final class MetalRenderer {
         swiftuiProvider: SwiftUIPreviewTextureProvider? = nil
     ) throws {
         self.device = device
-        guard let queue = commandQueue ?? device.makeCommandQueue() else {
+        guard let queue = commandQueue ?? Self.preferredCommandQueue(for: device) else {
             throw NSError(domain: "MetalRenderer", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to create MTLCommandQueue"])
         }
         self.commandQueue = queue
@@ -362,6 +631,9 @@ public final class MetalRenderer {
             textBuffers.append(tb)
             uiBufferCapacities.append(initialMaxUIInstances)
             textBufferCapacities.append(initialMaxTextVertices)
+        }
+        self.atlas.onSymbolRasterizerChanged = { [weak self] rasterizer in
+            self?.syncZeroKitSymbolRasterizer(rasterizer)
         }
     }
 
@@ -577,9 +849,36 @@ public final class MetalRenderer {
         atlas.resetIfNearlyFull()
 
         ctx.clearFrameLists()
+        releasePendingZeroKitScene()
         let atlasResetBefore = atlas.resetCount
         let effectiveAppWindowProvider = appWindowProvider ?? self.appWindowProvider
 
+        let activeZK = useZeroKitCompositor ? ensureZeroKitEngine() : nil
+        if let (comp, _, _) = activeZK {
+            comp.atlas.beginFrame()
+        }
+        func beginZKMirrorFrame() {
+            guard let (_, zk, ext) = activeZK else {
+                ctx.zeroKitContext = nil
+                ctx.zeroKitOrbTextureAllocator = nil
+                return
+            }
+            zk.theme = SuperspaceZeroKitTheme.obsidianOpal
+            zk.beginFrame(
+                viewportPt: CGSize(width: CGFloat(max(4, windowW)), height: CGFloat(max(4, windowH))),
+                scale: max(1.0, scale),
+                isLightMode: Float(clamp01(state.themeSpring.position)) > 0.5,
+                time: Float(state.elapsedTime)
+            )
+            zk.skipDefaultBackdrop = true
+            ctx.zeroKitContext = zk
+            ctx.zeroKitViewportPx = SIMD2<Float>(Float(max(4, windowW)) * max(1.0, scale), Float(max(4, windowH)) * max(1.0, scale))
+            ctx.zeroKitOrbTextureAllocator = { [weak ext] slot, wPx, hPx in
+                ext?.allocateOrbSpriteTexture(slot: slot, widthPx: wPx, heightPx: hPx)
+            }
+        }
+
+        beginZKMirrorFrame()
         var scene = SceneBuilder.build(
             ctx: ctx,
             state: state,
@@ -603,6 +902,7 @@ public final class MetalRenderer {
         // If an emergency mid-frame atlas reset occurred, rebuild geometry ONCE on the fresh atlas
         if atlas.resetCount != atlasResetBefore {
             ctx.clearFrameLists()
+            beginZKMirrorFrame()
             scene = SceneBuilder.build(
                 ctx: ctx,
                 state: state,
@@ -624,10 +924,175 @@ public final class MetalRenderer {
             )
         }
 
+        if let (_, zk, ext) = activeZK {
+            finalizeZeroKitMirrorScene(
+                zk: zk,
+                ext: ext,
+                scene: scene,
+                windowW: windowW
+            )
+        } else {
+            lastZeroKitScene = nil
+        }
+        ctx.zeroKitContext = nil
+        ctx.zeroKitOrbTextureAllocator = nil
+
         if publishScene {
             commitPresentedScene(scene)
         }
         return scene
+    }
+
+    private func finalizeZeroKitMirrorScene(
+        zk: ZeroKitCore.RenderContext,
+        ext: SuperspaceCompositorExtension,
+        scene: RenderScene,
+        windowW: Float
+    ) {
+        let s = max(1.0, scene.scale)
+
+        var insetScrollPocket: SuperspaceCore.ScrollEdgePocketConfig? = nil
+        if let pocket = scene.scrollEdgePocket, pocket.intensity > 0.002, scene.backdropAlpha >= 0.005 {
+            if pocket.topInsetPt <= 0.5 {
+                zk.setScrollEdgePocket(
+                    barHeightPt: pocket.barHeightPt,
+                    pocketExtentPt: pocket.pocketExtentPt,
+                    leadingInsetPt: pocket.leadingInsetPt,
+                    trailingInsetPt: pocket.trailingInsetPt,
+                    intensity: pocket.intensity,
+                    maskSigmaPt: pocket.maskSigmaPt,
+                    horizontalFeatherPt: pocket.horizontalFeatherPt,
+                    tintColor: pocket.tintColor,
+                    isLightModeOverride: scene.lightMode > 0.5
+                )
+            } else {
+                // Preserve exact `[topInsetPt ..< topInsetPt + pocketExtentPt]` scissoring so split chat
+                // headers above `topInsetPt` stay razor-crisp; register the exact band so ZeroKit builds
+                // `sceneTexture` and the 6-mip `.rgba16Float` `glassMipTexture` for `hooks.postGlass`.
+                let bandW = max(0.0, windowW - pocket.leadingInsetPt - pocket.trailingInsetPt)
+                if bandW > 0.5 && pocket.pocketExtentPt > 0.5 {
+                    zk.requiresOffscreenSceneTexture = true
+                    zk.registerGlassBandPx(SIMD4<Float>(
+                        pocket.leadingInsetPt * s,
+                        pocket.topInsetPt * s,
+                        bandW * s,
+                        pocket.pocketExtentPt * s
+                    ))
+                    insetScrollPocket = pocket
+                }
+            }
+        }
+
+        let shaderRectPx: CGRect? = {
+            guard let ss = scene.shaderSlotGeo, ss.opacity > 0.01 else { return nil }
+            return CGRect(
+                x: CGFloat(ss.rectPx.x),
+                y: CGFloat(ss.rectPx.y),
+                width: CGFloat(ss.rectPx.z),
+                height: CGFloat(ss.rectPx.w)
+            )
+        }()
+
+        let hasPass0ArtifactSlot: Bool = {
+            let hasWeb = (scene.webSlotGeo?.opacity ?? 0) > 0.01
+            let hasApp = (scene.appWindowSlotGeo?.opacity ?? 0) > 0.01
+            let hasSwiftUI = (scene.swiftuiSlotGeo?.opacity ?? 0) > 0.01 && scene.swiftuiExpectedRunKey != nil
+            let hasShader = (shaderRectPx?.width ?? 0) > 1.0 && (shaderRectPx?.height ?? 0) > 1.0
+            return hasWeb || hasApp || hasSwiftUI || hasShader
+        }()
+        let nativeLayerIdx = RenderLayer.nativeArtifact.rawValue
+        let hasNativeArtifactDraws = !ctx.layerUI[nativeLayerIdx].isEmpty
+            || !ctx.layerText[nativeLayerIdx].isEmpty
+            || !ctx.imageQuads[nativeLayerIdx].isEmpty
+        var artifactCompositeTex: MTLTexture? = nil
+        if hasPass0ArtifactSlot && hasNativeArtifactDraws {
+            let pxW = max(2, scene.windowSizePx.width)
+            let pxH = max(2, scene.windowSizePx.height)
+            if let compTex = ext.allocateArtifactSlotCompositeTexture(widthPx: pxW, heightPx: pxH) {
+                artifactCompositeTex = compTex
+                // Composite strictly AFTER `.nativeArtifact` (`.baseChrome` prefix) and BEFORE `.base` (`.cards`),
+                // preserving exact legacy Pass-0 painter order during fullscreen expansion over sibling slots.
+                zk.withOrderedGroup(layer: .baseChrome) {
+                    zk.addTexture(
+                        compTex,
+                        in: CGRect(x: 0, y: 0, width: CGFloat(Float(pxW) / s), height: CGFloat(Float(pxH) / s)),
+                        radiusPt: 0,
+                        contentMode: .stretch,
+                        alphaMode: .premultiplied,
+                        nearestSampling: true,
+                        opacity: 1.0,
+                        layer: .baseChrome
+                    )
+                }
+            }
+        } else {
+            ext.releaseArtifactSlotCompositeTexture()
+        }
+
+        // NOTE: External live texture slots (`webSlotGeo`, `appWindowSlotGeo`, `swiftuiSlotGeo`) and procedural
+        // `shaderSlotGeo` are drawn strictly at the tail of `hooks.background` (or into `artifactCompositeTex`
+        // composited right after `.nativeArtifact` and before `.base`), with `swiftuiProvider?.acquireFrameForGPU`
+        // invoked strictly at encode time (never speculatively here during `prepareScene`).
+        ext.frameParams = SuperspaceCompositorFrameParams(
+            backdrop: scene.backdropConfig,
+            elapsedTime: Float(scene.elapsedTime),
+            lightMode: scene.lightMode,
+            activePulse: scene.isWorking ? 0.85 : 0.25,
+            backdropAlpha: scene.backdropAlpha,
+            fullyCoveredByOpaqueSlot: scene.fullyCoveredByOpaqueSlot,
+            cloudRegions: scene.cloudRegions,
+            webSlotGeo: scene.webSlotGeo,
+            appWindowSlotGeo: scene.appWindowSlotGeo,
+            swiftuiSlotGeo: scene.swiftuiSlotGeo,
+            swiftuiExpectedRunKey: scene.swiftuiExpectedRunKey,
+            preGlassShaderRectPx: shaderRectPx,
+            preGlassCornerRadiusPx: scene.shaderSlotGeo?.radiusPx ?? 24,
+            preGlassSceneIndex: scene.shaderSceneIndex,
+            preGlassExpansion: scene.expansion,
+            artifactSlotCompositeTexture: artifactCompositeTex,
+            preGlassCustomUIInstances: ctx.zeroKitPreGlassCustomUI,
+            overlayCustomUIInstances: ctx.zeroKitOverlayCustomUI,
+            overlayTopCustomUIInstances: ctx.zeroKitOverlayTopCustomUI,
+            baseOrbSpriteJobs: ctx.zeroKitBaseOrbJobs,
+            overlayOrbSpriteJobs: ctx.zeroKitOverlayOrbJobs,
+            insetScrollEdgePocket: insetScrollPocket
+        )
+
+        let slot = ZeroKitCompletionSlot()
+        let lease = ZeroKitCompletionLease(slot: slot)
+        zk.retainedFrameRefs.append(lease)
+        pendingZeroKitLease = lease
+        lastZeroKitScene = zk.finishScene()
+    }
+
+    private func bindZeroKitEncodeProviders(
+        ext: SuperspaceCompositorExtension,
+        appWindowProvider: AppWindowTextureProvider?
+    ) {
+        let activeWeb = self.webProvider
+        let activeApp = appWindowProvider ?? self.appWindowProvider
+        let activeSwiftUI = self.swiftuiProvider
+        ext.webTextureProvider = { activeWeb.latestTexture }
+        ext.appWindowTextureProvider = { activeApp?.latestTexture }
+        ext.swiftuiFrameAcquirer = { expectedKey in
+            activeSwiftUI?.acquireFrameForGPU(expectedRunKey: expectedKey)
+        }
+    }
+
+    private func clearZeroKitEncodeProviders(ext: SuperspaceCompositorExtension, wasSubmitted: Bool) {
+        ext.webTextureProvider = nil
+        ext.appWindowTextureProvider = nil
+        ext.swiftuiFrameAcquirer = nil
+        ext.finishEncodeScopedSwiftUITokens(wasSubmitted: wasSubmitted)
+    }
+
+    /// Fail-closed guard: whenever a `.web` Chromium OSR slot is active and the caller explicitly
+    /// injected a `MTLCommandQueue` different from ZeroKit's shared queue, fall back to legacy encode
+    /// on `self.commandQueue` so Chromium's rotating texture pool stays strictly FIFO-serialized.
+    private func hasCrossQueueExternalOSR(scene: RenderScene) -> Bool {
+        guard let zkComp = zeroKitCompositor else { return false }
+        let hasActiveWebSlot = (scene.webSlotGeo?.opacity ?? 0) > 0.01
+        return hasActiveWebSlot && (self.commandQueue !== zkComp.commandQueue)
     }
 
     /// Publishes `scene` as the active hit-testing snapshot strictly after GPU presentation succeeds.
@@ -660,6 +1125,108 @@ public final class MetalRenderer {
         let pxW = max(4, drawable.texture.width)
         let pxH = max(4, drawable.texture.height)
         let wantCapture = captureToPNGPath != nil
+
+        if useZeroKitCompositor,
+           !wantCapture,
+           !hasCrossQueueExternalOSR(scene: scene),
+           let zkComp = zeroKitCompositor,
+           let zkExt = zeroKitExtension,
+           let zkScene = lastZeroKitScene {
+            let timingToken = timingRing.beginFrameSlot(cpuMs: 0, drawableWaitMs: drawableWaitMs)
+            if presentsWithTransaction {
+                if isIdleFinalFrame {
+                    timingRing.resetPresentedBaseline()
+                }
+            } else {
+                #if !targetEnvironment(simulator)
+                let ring = self.timingRing
+                let presentedCb = self.onFramePresented
+                drawable.addPresentedHandler { [weak self] presentedDrawable in
+                    let t = presentedDrawable.presentedTime
+                    guard t > 0 else { return }
+                    ring.recordPresented(
+                        token: timingToken,
+                        time: t,
+                        expectedVsyncMs: expectedVsyncMs,
+                        isIdleFinalFrame: isIdleFinalFrame
+                    )
+                    if let presentedCb {
+                        DispatchQueue.main.async {
+                            guard let self else { return }
+                            let prev = self.lastPresentedHostTime
+                            self.lastPresentedHostTime = isIdleFinalFrame ? 0 : t
+                            if prev > 0 && t > prev {
+                                presentedCb((t - prev) * 1000.0)
+                            }
+                        }
+                    }
+                }
+                #endif
+            }
+
+            let completionLease = pendingZeroKitLease
+            let completionSlot = completionLease?.slot
+            if let completionLease, let completionSlot {
+                completionLease.retainCompositor(zkComp)
+                completionSlot.arm(owner: self, timingToken: timingToken)
+                zeroKitTimingLock.lock()
+                pendingZeroKitCompletionSlots.append(completionSlot)
+                zeroKitTimingLock.unlock()
+                gpuMetricsLock.lock()
+                inflightGPUFrames += 1
+                pendingVolatileReclaim = false
+                reclaimGeneration &+= 1
+                gpuMetricsLock.unlock()
+            }
+
+            bindZeroKitEncodeProviders(ext: zkExt, appWindowProvider: appWindowProvider)
+            let metrics = zkComp.encode(
+                scene: zkScene,
+                drawable: drawable,
+                presentsWithTransaction: presentsWithTransaction,
+                drawableWaitMs: drawableWaitMs,
+                expectedVsyncMs: expectedVsyncMs,
+                isIdleFinalFrame: isIdleFinalFrame
+            )
+            clearZeroKitEncodeProviders(ext: zkExt, wasSubmitted: metrics.wasSubmitted)
+
+            if !metrics.wasSubmitted {
+                completionSlot?.cancelBeforeSubmission()
+                completionLease?.releaseRetainedCompositor()
+            }
+            releasePendingZeroKitScene()
+
+            if metrics.wasSubmitted {
+                #if targetEnvironment(simulator)
+                if !presentsWithTransaction {
+                    let now = CACurrentMediaTime()
+                    timingRing.recordPresented(
+                        token: timingToken,
+                        time: now,
+                        expectedVsyncMs: expectedVsyncMs,
+                        isIdleFinalFrame: isIdleFinalFrame
+                    )
+                    if let presentedCb = self.onFramePresented {
+                        let prev = self.lastPresentedHostTime
+                        self.lastPresentedHostTime = isIdleFinalFrame ? 0 : now
+                        if prev > 0 && now > prev {
+                            presentedCb((now - prev) * 1000.0)
+                        }
+                    }
+                }
+                #endif
+                lastCpuEncodeMs = metrics.cpuEncodeMs
+                timingRing.updateSubmissionCpuMs(token: timingToken, cpuMs: metrics.cpuEncodeMs)
+                lastBlurPyramidPassCount = metrics.blurPyramidPasses
+                lastGlassPyramidValid = metrics.blurPyramidPasses > 0
+                lastGlassPyramidUsedFallback = false
+                zeroKitEncodedFrameCount += 1
+            }
+            return metrics.wasSubmitted
+        }
+
+        // Release any pending ZeroKit scene & retained preview leases before falling back to legacy encode (e.g. PNG capture).
+        releasePendingZeroKitScene()
 
         guard inflightSemaphore.wait(timeout: .now() + .milliseconds(16)) == .success else {
             return false
@@ -824,6 +1391,8 @@ public final class MetalRenderer {
         appWindowProvider: AppWindowTextureProvider? = nil,
         forceContoursRefresh: Bool = true
     ) -> MTLTexture? {
+        // Never leave a mirrored ZeroKit scene & its preview retainedRefs hanging if legacy offscreen encode runs directly.
+        releasePendingZeroKitScene()
         let pxW = max(4, widthPx ?? scene.windowSizePx.width)
         let pxH = max(4, heightPx ?? scene.windowSizePx.height)
 
@@ -2019,6 +2588,46 @@ public final class MetalRenderer {
         appWindowProvider: AppWindowTextureProvider? = nil,
         forceContoursRefresh: Bool = true
     ) -> (image: CGImage, gpuMs: Double)? {
+        if useZeroKitCompositor,
+           widthPx == nil,
+           heightPx == nil,
+           !hasCrossQueueExternalOSR(scene: scene),
+           let zkComp = zeroKitCompositor,
+           let zkExt = zeroKitExtension,
+           let zkScene = lastZeroKitScene {
+            bindZeroKitEncodeProviders(ext: zkExt, appWindowProvider: appWindowProvider)
+            var didSubmit = false
+            defer { clearZeroKitEncodeProviders(ext: zkExt, wasSubmitted: didSubmit) }
+            do {
+                let (img, metrics) = try zkComp.encodeOffscreen(scene: zkScene)
+                didSubmit = true
+                didUseZeroKitOffscreenCapture = true
+                let cmdStatus = zkExt.lastEncodedCommandBuffer?.status
+                releasePendingZeroKitScene()
+                if let cmdStatus, cmdStatus != .completed {
+                    lastOffscreenGpuMs = 0.0
+                    return nil
+                }
+                lastOffscreenGpuMs = metrics.gpuExecMs
+                lastBlurPyramidPassCount = metrics.blurPyramidPasses
+                lastGlassPyramidValid = metrics.blurPyramidPasses > 0
+                lastGlassPyramidUsedFallback = false
+                zeroKitEncodedFrameCount += 1
+                if let outPath = captureToPNGPath {
+                    guard Self.saveCGImageToPNG(img, path: outPath) else {
+                        return nil
+                    }
+                }
+                return (img, metrics.gpuExecMs)
+            } catch {
+                releasePendingZeroKitScene()
+                return nil
+            }
+        }
+
+        // Release any pending ZeroKit scene & retained preview leases before falling back to legacy offscreen encode.
+        releasePendingZeroKitScene()
+
         guard let tex = encodeOffscreen(
             scene: scene,
             state: state,

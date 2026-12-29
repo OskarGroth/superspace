@@ -240,7 +240,14 @@ public final class CoreTextAtlas {
     /// Primary atlas texture (Page 0 `.r8Unorm` monochrome page).
     public var texture: MTLTexture { pages[0] }
     public var pageCount: Int { pages.count }
-    public var symbolRasterizer: SymbolRasterizer?
+    public var symbolRasterizer: SymbolRasterizer? {
+        didSet {
+            onSymbolRasterizerChanged?(symbolRasterizer)
+        }
+    }
+    /// Internal observer notified whenever the platform installs or replaces `symbolRasterizer`,
+    /// allowing `MetalRenderer` to mirror SF Symbol rasterization to `ZeroKitCore.Compositor.atlas`.
+    public var onSymbolRasterizerChanged: ((SymbolRasterizer?) -> Void)?
 
     private let padding: Int = 2
     private let baseSoftMaxPages: Int = 4
