@@ -438,6 +438,29 @@ public final class MetalPipelineLibrary: @unchecked Sendable {
     public var artifactPipeline: MTLRenderPipelineState {
         lazyPipeline(key: "artifact", vertex: "artifactVertex", fragment: "artifactSceneFragment", blending: true)
     }
+
+    /// Returns a lazily-compiled, binary-archive-cached pipeline state for the requested shader functions
+    /// and target pixel format (`.bgra8Unorm` SDR or `.rgba16Float` XDR/EDR) for ZeroKit `CompositorRenderHooks`.
+    /// Set `constantAlphaBlend = true` to modulate opaque fragment output via `MTLRenderCommandEncoder.setBlendColor(alpha:)`.
+    public func pipeline(
+        vertex: String,
+        fragment: String,
+        pixelFormat: MTLPixelFormat,
+        blending: Bool = false,
+        constantAlphaBlend: Bool = false
+    ) -> MTLRenderPipelineState {
+        let preset: BlendPreset = constantAlphaBlend ? .constantAlpha : .standard
+        let effectiveBlending = blending || constantAlphaBlend
+        let key = "\(vertex):\(fragment):fmt\(pixelFormat.rawValue):b\(effectiveBlending ? 1 : 0):ca\(constantAlphaBlend ? 1 : 0)"
+        return lazyPipeline(
+            key: key,
+            vertex: vertex,
+            fragment: fragment,
+            pixelFormat: pixelFormat,
+            blending: effectiveBlending,
+            blendPreset: preset
+        )
+    }
     public var artifactTexturePipeline: MTLRenderPipelineState {
         lazyPipeline(key: "artifactTexture", vertex: "artifactVertex", fragment: "artifactTextureFragment", blending: true)
     }
@@ -554,6 +577,7 @@ public final class MetalPipelineLibrary: @unchecked Sendable {
         case standard
         case plusLighter
         case plusDarker
+        case constantAlpha
     }
 
     private func makeDescriptor(
@@ -607,6 +631,14 @@ public final class MetalPipelineLibrary: @unchecked Sendable {
             att.destinationRGBBlendFactor = .one
             att.sourceAlphaBlendFactor = .zero
             att.destinationAlphaBlendFactor = .one
+        } else if blending && blendPreset == .constantAlpha {
+            att.isBlendingEnabled = true
+            att.rgbBlendOperation = .add
+            att.alphaBlendOperation = .add
+            att.sourceRGBBlendFactor = .blendAlpha
+            att.destinationRGBBlendFactor = .oneMinusBlendAlpha
+            att.sourceAlphaBlendFactor = .blendAlpha
+            att.destinationAlphaBlendFactor = .oneMinusBlendAlpha
         } else if blending {
             att.isBlendingEnabled = true
             att.rgbBlendOperation = .add

@@ -14,7 +14,7 @@ let package = Package(
         .executable(name: "superspace-sim-host", targets: ["SuperspaceSimHost"])
     ],
     dependencies: [
-        .package(url: "https://github.com/OskarGroth/ZeroKit.git", revision: "38a40e566131d3fed4af9b3ff53a70dd3eb5152d")
+        .package(url: "https://github.com/OskarGroth/ZeroKit.git", revision: "c8cbb607a556aa7035b69a06eb439c1332abe2ea")
     ],
     targets: [
         .target(
@@ -28,7 +28,8 @@ let package = Package(
         .target(
             name: "SuperspaceCore",
             dependencies: [
-                .product(name: "ZeroKitCore", package: "ZeroKit")
+                .product(name: "ZeroKitCore", package: "ZeroKit"),
+                .product(name: "ZeroKitUI", package: "ZeroKit")
             ],
             path: "Sources/SuperspaceCore",
             linkerSettings: [
@@ -46,7 +47,8 @@ let package = Package(
             dependencies: [
                 "SuperspaceCore",
                 "CMachIOSurface",
-                .product(name: "ZeroKitMac", package: "ZeroKit")
+                .product(name: "ZeroKitMac", package: "ZeroKit"),
+                .product(name: "ZeroKitUI", package: "ZeroKit")
             ],
             path: "Sources/SuperspaceMetal",
             linkerSettings: [
@@ -107,6 +109,7 @@ let package = Package(
             dependencies: [
                 "SuperspaceCore",
                 .product(name: "ZeroKitCore", package: "ZeroKit"),
+                .product(name: "ZeroKitUI", package: "ZeroKit"),
                 .product(name: "ZeroKitMac", package: "ZeroKit", condition: .when(platforms: [.macOS])),
                 .product(name: "ZeroKitTestKit", package: "ZeroKit")
             ],
