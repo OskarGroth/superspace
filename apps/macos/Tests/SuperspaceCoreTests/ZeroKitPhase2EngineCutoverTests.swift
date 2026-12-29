@@ -138,12 +138,22 @@ final class ZeroKitPhase2EngineCutoverTests: XCTestCase {
                 // ZeroKit runs 1 pyramid pass normally, or 2 when Pass 1.5 refreshes the blur pyramid after
                 // compositing NSScrollPocket beneath overlapping top floating glass pills.
                 XCTAssertLessThanOrEqual(renderer.lastBlurPyramidPassCount, 2)
+                XCTAssertEqual(renderer.atlas.pageCount, 0, "Scene=\(name) light=\(isLight) must allocate ZERO legacy CoreTextAtlas pages")
+                XCTAssertTrue(renderer.ctx.layerUI.allSatisfy(\.isEmpty), "Scene=\(name) light=\(isLight) must not populate legacy layerUI")
+                XCTAssertTrue(renderer.ctx.layerText.allSatisfy(\.isEmpty), "Scene=\(name) light=\(isLight) must not populate legacy layerText")
+                XCTAssertTrue(renderer.ctx.imageQuads.allSatisfy(\.isEmpty), "Scene=\(name) light=\(isLight) must not populate legacy imageQuads")
             }
         }
 
         XCTAssertTrue(renderer.isZeroKitCompositorActive)
         XCTAssertEqual(renderer.activeAtlasResetCount, atlasResetsBefore ?? 0, "8-scene Dark/Light sweep must trigger 0 atlas resets")
         XCTAssertGreaterThan(renderer.activeCachedGlyphCount, 0)
+        XCTAssertEqual(renderer.atlas.pageCount, 0, "Production ZeroKit rendering must allocate ZERO legacy CoreTextAtlas GPU pages")
+        XCTAssertEqual(renderer.atlas.cachedGlyphCount, 0, "Production ZeroKit rendering must perform ZERO duplicate CoreTextAtlas glyph rasterizations")
+        XCTAssertEqual(renderer.atlas.cachedSymbolCount, 0, "Production ZeroKit rendering must perform ZERO duplicate CoreTextAtlas SF Symbol rasterizations")
+        XCTAssertTrue(renderer.ctx.layerUI.allSatisfy(\.isEmpty), "Production ZeroKit rendering must not churn legacy layerUI arrays")
+        XCTAssertTrue(renderer.ctx.layerText.allSatisfy(\.isEmpty), "Production ZeroKit rendering must not churn legacy layerText arrays")
+        XCTAssertTrue(renderer.ctx.imageQuads.allSatisfy(\.isEmpty), "Production ZeroKit rendering must not churn legacy imageQuads arrays")
         XCTAssertEqual(renderer.zeroKitEncodedFrameCount, expectedFrames)
         let ext = renderer.zeroKitExtension
         XCTAssertGreaterThan(ext.backgroundPassCount, 0, "hooks.background must encode Living Backdrop")

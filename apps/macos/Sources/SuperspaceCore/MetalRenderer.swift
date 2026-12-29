@@ -236,10 +236,12 @@ public final class MetalRenderer {
 
     // MARK: - Lifecycle & Idle Memory Reclaim
 
-    /// Call once per frame on macOS & iOS before building geometry so glyph atlases
-    /// wake cleanly from idle `.volatile` state and retire stale pages.
+    /// Call once per frame on macOS & iOS before building geometry so ZeroKit's glyph atlas
+    /// wakes cleanly from idle `.volatile` state and retires stale pages.
     public func beginFrame() {
-        atlas.beginFrame()
+        if atlas.pageCount > 0 || atlas.retiredPageBatchCount > 0 {
+            atlas.beginFrame()
+        }
         zeroKitCompositor.atlas.beginFrame()
     }
 
@@ -474,13 +476,13 @@ public final class MetalRenderer {
         publishScene: Bool = true
     ) -> RenderScene {
         _ = wakeFromIdleMemoryReclaim()
-        atlas.beginFrame()
-        atlas.resetIfNearlyFull()
+        if atlas.pageCount > 0 || atlas.retiredPageBatchCount > 0 {
+            atlas.beginFrame()
+        }
         zeroKitCompositor.atlas.beginFrame()
 
         ctx.clearFrameLists()
         releasePendingZeroKitScene()
-        let atlasResetBefore = atlas.resetCount
         let zkAtlasResetBefore = zeroKitCompositor.atlas.resetCount
         let effectiveAppWindowProvider = appWindowProvider ?? self.appWindowProvider
 
@@ -525,8 +527,8 @@ public final class MetalRenderer {
             selectionDragUpdatePt: selectionDragUpdatePt
         )
 
-        // If an emergency mid-frame atlas reset occurred on either atlas, rebuild geometry ONCE on the fresh atlas
-        if atlas.resetCount != atlasResetBefore || zeroKitCompositor.atlas.resetCount != zkAtlasResetBefore {
+        // If an emergency mid-frame atlas reset occurred on ZeroKit's atlas, rebuild geometry ONCE on the fresh atlas
+        if zeroKitCompositor.atlas.resetCount != zkAtlasResetBefore {
             ctx.clearFrameLists()
             beginZKFrame()
             scene = SceneBuilder.build(
@@ -626,10 +628,7 @@ public final class MetalRenderer {
             let hasShader = (shaderRectPx?.width ?? 0) > 1.0 && (shaderRectPx?.height ?? 0) > 1.0
             return hasWeb || hasApp || hasSwiftUI || hasShader
         }()
-        let nativeLayerIdx = RenderLayer.nativeArtifact.rawValue
-        let hasNativeArtifactDraws = !ctx.layerUI[nativeLayerIdx].isEmpty
-            || !ctx.layerText[nativeLayerIdx].isEmpty
-            || !ctx.imageQuads[nativeLayerIdx].isEmpty
+        let hasNativeArtifactDraws = ctx.hasNativeArtifactDraws
         var artifactCompositeTex: MTLTexture? = nil
         if hasPass0ArtifactSlot && hasNativeArtifactDraws {
             let pxW = max(2, scene.windowSizePx.width)

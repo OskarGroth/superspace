@@ -753,6 +753,7 @@ public enum UIPrimitives {
            opacity >= 0.99,
            w >= 54.0,
            h >= 24.0 {
+            ctx.markNativeArtifactDrawIfActive()
             _ = MacOSControls.drawSwitch(
                 into: zk,
                 id: id,
@@ -849,6 +850,7 @@ public enum UIPrimitives {
         let dotX = x + (size - dotSz) * 0.5
         let dotY = y + (size - dotSz) * 0.5
         if let zk = ctx.zeroKitContext {
+            ctx.markNativeArtifactDrawIfActive()
             MacOSControls.drawSpinner(
                 into: zk,
                 rect: rect,
@@ -897,6 +899,7 @@ public enum UIPrimitives {
         )
         let fillW = clamped > 0.005 ? min(w, max(h, w * clamped)) : 0
         if let zk = ctx.zeroKitContext, opacity >= 0.99 {
+            ctx.markNativeArtifactDrawIfActive()
             MacOSControls.drawProgressBar(
                 into: zk,
                 rect: rect,

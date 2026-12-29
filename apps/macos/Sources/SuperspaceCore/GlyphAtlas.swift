@@ -237,8 +237,13 @@ public final class CoreTextAtlas {
     public let atlasWidth: Int = 2048
     public let atlasHeight: Int = 2048
     public private(set) var pages: [MTLTexture] = []
-    /// Primary atlas texture (Page 0 `.r8Unorm` monochrome page).
-    public var texture: MTLTexture { pages[0] }
+    /// Primary atlas texture (Page 0 `.r8Unorm` monochrome page), lazily allocated on demand.
+    public var texture: MTLTexture {
+        if pages.isEmpty {
+            appendNewPage(isR8: true)
+        }
+        return pages[0]
+    }
     public var pageCount: Int { pages.count }
     public var symbolRasterizer: SymbolRasterizer? {
         didSet {
@@ -457,7 +462,6 @@ public final class CoreTextAtlas {
     public init(device: MTLDevice, symbolRasterizer: SymbolRasterizer? = nil) {
         self.device = device
         self.symbolRasterizer = symbolRasterizer
-        appendNewPage(isR8: true)
     }
 
     private func appendNewPage(isR8: Bool) {
@@ -599,7 +603,6 @@ public final class CoreTextAtlas {
         resetCount &+= 1
         pendingRecycle = false
         isMarkedVolatile = false
-        appendNewPage(isR8: true)
         peakPagesInCurrentFrame = pages.count
     }
 
@@ -1616,6 +1619,10 @@ public final class CoreTextAtlas {
     /// mixed-generation corruption of already-emitted quads). When soft/hard caps are approached,
     /// `pendingRecycle` is flagged so `beginFrame()` cleanly recycles before the next frame starts.
     private func allocateSlot(widthPx: Int, heightPx: Int, pixels: [UInt8], isR8: Bool) -> AtlasSlot? {
+        // Preserve Page 0 `.r8Unorm` contract even when a color emoji or SF Symbol is rasterized first.
+        if !isR8 && pages.isEmpty {
+            appendNewPage(isR8: true)
+        }
         let activeIdx = isR8 ? monoShelf.pageIndex : rgbaShelf.pageIndex
         if activeIdx < 0 || activeIdx >= pages.count {
             if pages.count >= adaptiveSoftMaxPages { pendingRecycle = true }

@@ -2673,8 +2673,7 @@ vertex UIVertexOut uiSurfaceCroppedVertex(
     return out;
 }
 
-// Specialized zero-texture Mode 0 Solid / Translucent Surface + Border SDF evaluator (ZeroKit v0.4.0).
-// Shared by both `uiSolidFragment` (lean zero-texture PSO) and `uiSurfaceFragment` for bit-for-bit parity.
+// Mode 0 Solid / Translucent Surface + Border SDF evaluator.
 inline float4 evaluateMode0SolidUI(UIVertexOut in) {
     float2 halfSize = in.rect.zw * 0.5;
     float radius = in.params0.x;
@@ -2707,16 +2706,6 @@ inline float4 evaluateMode0SolidUI(UIVertexOut in) {
     return float4(col.rgb, col.a * shapeMask * opacity);
 }
 
-fragment float4 uiSolidFragment(UIVertexOut in [[stage_in]]) {
-    if (in.clipRect.z > 0.0 && in.clipRect.w > 0.0) {
-        if (in.pixelPos.x < in.clipRect.x || in.pixelPos.x > in.clipRect.x + in.clipRect.z ||
-            in.pixelPos.y < in.clipRect.y || in.pixelPos.y > in.clipRect.y + in.clipRect.w) {
-            discard_fragment();
-        }
-    }
-    return evaluateMode0SolidUI(in);
-}
-
 fragment float4 uiSurfaceFragment(
     UIVertexOut in [[stage_in]],
     texture2d<float> blurTex [[texture(0)]],
@@ -2745,32 +2734,6 @@ fragment float4 uiSurfaceFragment(
     }
 
     float d = sdSquircle(in.localPos, halfSize, radius);
-
-    // Mode 5: Pure Optical ContentBlurLayer (matches web/src/construct/orbitalHud.css `.content-blur-layer`)
-    // Pure neutral optical blur (0% solid tint/cushion) with exact luminance parity beside sharp Contours.
-    // Softly defocuses the live Contours backdrop strictly behind actual drawn content blocks with a smooth
-    // Gaussian feather so empty negative space stays 100% razor-sharp — zero card box, zero border, zero tint.
-    if (mode == 5) {
-        float feather = max(borderW, 18.0);
-        float dist = max(d, 0.0);
-        float t = dist / feather;
-        if (t >= 2.35) discard_fragment();
-        float window = 1.0 - smoothstep(1.20, 2.35, t);
-        float blurMask = exp(-t * t * 1.75) * window * opacity;
-        if (blurMask <= 0.002) discard_fragment();
-
-        constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
-        float2 bMax = max(passU.blurMaxUV, float2(0.001));
-        float2 uv = clamp(in.screenUV * passU.blurUVScale, float2(0.0), bMax);
-        float2 dUV = float2(0.0028, 0.0044) * passU.blurUVScale;
-        float3 col = blurTex.sample(s, uv).rgb * 0.36;
-        col += blurTex.sample(s, clamp(uv + float2( dUV.x,  dUV.y), float2(0.0), bMax)).rgb * 0.16;
-        col += blurTex.sample(s, clamp(uv + float2(-dUV.x,  dUV.y), float2(0.0), bMax)).rgb * 0.16;
-        col += blurTex.sample(s, clamp(uv + float2( dUV.x, -dUV.y), float2(0.0), bMax)).rgb * 0.16;
-        col += blurTex.sample(s, clamp(uv + float2(-dUV.x, -dUV.y), float2(0.0), bMax)).rgb * 0.16;
-        col += (ignDither(in.pixelPos) - 0.5) * (1.2 / 255.0);
-        return float4(clamp(col, 0.0, 1.0), blurMask);
-    }
 
     // Mode 4: Borderless Feathered Optical Smoke Halo (ChatGPT Sky / visionOS atmospheric blur bloom)
     // Melts the true 4-pass Dual-Kawase blurred scene smoothly into crisp background content with
