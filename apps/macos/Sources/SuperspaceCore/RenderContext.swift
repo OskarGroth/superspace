@@ -1,6 +1,7 @@
 import Foundation
 import CoreGraphics
 import Metal
+@_spi(ZeroKitGPU) @_spi(ZeroKitGPU) import ZeroKitCore
 import simd
 
 // MARK: - GPU Primitive & Pass Uniform Structs (Must match Shaders.swift 1:1)
@@ -430,6 +431,79 @@ public final class RenderContext {
     public var axReadOnlyTextAreas: [AXReadOnlyTextAreaDescriptor]
     public var activeLayer: RenderLayer = .base
 
+    /// Optional live `ZeroKitCore.RenderContext` mirror populated during `MetalRenderer.prepareScene`
+    /// when `useZeroKitCompositor == true`. Allows every existing Superspace view to draw through
+    /// `ZeroKitCore.Compositor` without changing view signatures, while letting views opt directly
+    /// into `ZeroKitUI` primitives (`MacOSControls.draw*`, `addTexture`, etc.).
+    public weak var zeroKitContext: ZeroKitCore.RenderContext? = nil
+    /// Custom Superspace Mode 2 Living Orb & Mode 4 Sky Smoke instances queued for `hooks.preGlass` (`.nativeArtifact` / `.base`).
+    public var zeroKitPreGlassCustomUI: [UIInstanceGPU] = []
+    /// Custom Superspace Mode 2 Living Orb & Mode 4 Sky Smoke instances queued for `hooks.postGlass` (`.skyBack` + Sky Smoke).
+    public var zeroKitOverlayCustomUI: [UIInstanceGPU] = []
+    /// Fallback `.skyFront` / `.skyTop` Living Orb instances when no offscreen orb-sprite allocator is bound.
+    public var zeroKitOverlayTopCustomUI: [UIInstanceGPU] = []
+    /// Offscreen `.rgba16Float` Living Orb sprite jobs on `.nativeArtifact` / `.base` baked at the tail
+    /// of `hooks.background` (with live 1/4-res Living Backdrop refraction) and composited strictly in exact
+    /// painter order via `zk.withOrderedGroup { zk.addTexture(...) }`.
+    public var zeroKitBaseOrbJobs: [ZeroKitOverlayOrbSpriteJob] = []
+    /// Offscreen orb & Sky Smoke sprite render jobs baked during `hooks.postGlass` (with live 6-mip refraction)
+    /// and composited strictly in exact painter order via `zk.withOrderedGroup { zk.addTexture(...) }` so
+    /// higher-priority turn cards, modals, command palette, popovers, and text always paint in exact order.
+    public var zeroKitOverlayOrbJobs: [ZeroKitOverlayOrbSpriteJob] = []
+    /// Active viewport pixel bounds for clamping cropped sprite textures in `addSmokeHalo` / `addLivingOrb`.
+    public var zeroKitViewportPx: SIMD2<Float> = .zero
+    /// Allocator callback bound by `MetalRenderer` during ZeroKit mirror frames to vend cached `.rgba16Float` sprites.
+    public var zeroKitOrbTextureAllocator: ((_ slot: Int, _ widthPx: Int, _ heightPx: Int) -> MTLTexture?)? = nil
+
+    public var activeZeroKitLayer: ZeroKitCore.RenderLayer {
+        Self.zeroKitLayer(for: activeLayer)
+    }
+
+    /// Preserves exact legacy Superspace painter order inside ZeroKit:
+    /// `.nativeArtifact` (0) -> `.baseChrome` (0) BEFORE `.base` (1) -> `.cards` (1), both inside Pass 0
+    /// before the 6-mip blur pyramid, followed by `.skyBack` -> `.glassChrome`, `.skyFront` -> `.overlay`,
+    /// and `.skyTop` -> `.menuOverlay`.
+    public static func zeroKitLayer(for layer: RenderLayer) -> ZeroKitCore.RenderLayer {
+        switch layer {
+        case .nativeArtifact: return .baseChrome
+        case .base: return .cards
+        case .skyBack: return .glassChrome
+        case .skyFront: return .overlay
+        case .skyTop: return .menuOverlay
+        }
+    }
+
+    public static func zeroKitFontRole(for role: FontRole) -> ZeroKitCore.FontRole {
+        switch role {
+        case .regular: return .regular
+        case .medium: return .medium
+        case .semibold: return .semibold
+        case .bold: return .bold
+        case .italic: return .italic
+        case .mono: return .mono
+        case .monoMedium: return .monoMedium
+        }
+    }
+
+    public static func zeroKitVibrancy(for vibrancy: GlyphVibrancy) -> ZeroKitCore.GlyphVibrancy {
+        switch vibrancy {
+        case .none: return .none
+        case .plusLighter: return .plusLighter
+        case .plusDarker: return .plusDarker
+        }
+    }
+
+    public func zeroKitClipPt(fromPx clipPx: SIMD4<Float>) -> CGRect? {
+        guard clipPx.z > 0, clipPx.w > 0 else { return nil }
+        let inv = 1.0 / max(1.0, scale)
+        return CGRect(
+            x: CGFloat(clipPx.x * inv),
+            y: CGFloat(clipPx.y * inv),
+            width: CGFloat(clipPx.z * inv),
+            height: CGFloat(clipPx.w * inv)
+        )
+    }
+
     public var scale: Float = 2.0
     public var light: Float = 0.0
     public var pal: ThemePalette = ThemePalette.make(light: 0.0)
@@ -505,6 +579,11 @@ public final class RenderContext {
         secondaryTextFields.removeAll(keepingCapacity: true)
         axStaticTexts.removeAll(keepingCapacity: true)
         axReadOnlyTextAreas.removeAll(keepingCapacity: true)
+        zeroKitPreGlassCustomUI.removeAll(keepingCapacity: true)
+        zeroKitOverlayCustomUI.removeAll(keepingCapacity: true)
+        zeroKitOverlayTopCustomUI.removeAll(keepingCapacity: true)
+        zeroKitBaseOrbJobs.removeAll(keepingCapacity: true)
+        zeroKitOverlayOrbJobs.removeAll(keepingCapacity: true)
         builtAtlasGeneration = atlas.resetCount
     }
 
@@ -596,6 +675,19 @@ public final class RenderContext {
             params0: SIMD4<Float>(radius * scale, borderWidth * scale, 0, opacity),
             params1: .zero
         ))
+        if let zk = zeroKitContext, opacity > 0.002, w > 0.25, h > 0.25 {
+            zk.addRect(
+                CGRect(x: CGFloat(x), y: CGFloat(y), width: CGFloat(w), height: CGFloat(h)),
+                radiusPt: radius,
+                fill: fill,
+                border: border,
+                borderWidthPt: borderWidth,
+                opacity: opacity,
+                continuous: radius > 0.5,
+                clipPt: zeroKitClipPt(fromPx: clipPx),
+                layer: activeZeroKitLayer
+            )
+        }
     }
 
     public func addSkyGlassRect(
@@ -625,6 +717,19 @@ public final class RenderContext {
             params0: SIMD4<Float>(radius * scale, borderWidth * scale, 1, opacity),
             params1: SIMD4<Float>(lm, glassStrength, max(1.0, scale), 0)
         ))
+        if let zk = zeroKitContext, opacity > 0.005, w > 0.5, h > 0.5 {
+            zk.addLiquidGlass(
+                CGRect(x: CGFloat(x), y: CGFloat(y), width: CGFloat(w), height: CGFloat(h)),
+                radiusPt: radius,
+                tint: fill,
+                border: border,
+                borderWidthPt: borderWidth,
+                strength: glassStrength,
+                opacity: opacity,
+                lightModeOverride: lm,
+                layer: activeZeroKitLayer
+            )
+        }
     }
 
     /// Emits a Mode 4 Borderless Feathered Optical Smoke Blur Halo (`feather` in points).
@@ -645,13 +750,100 @@ public final class RenderContext {
             width: CGFloat((w + pad * 2.0) * scale),
             height: CGFloat((h + pad * 2.0) * scale)
         ))
-        layerUI[activeLayer.rawValue].append(UIInstanceGPU(
+        let inst = UIInstanceGPU(
             rect: SIMD4<Float>(x * scale, y * scale, w * scale, h * scale),
             clipRect: .zero,
             fillColor: fill,
             borderColor: .zero,
             params0: SIMD4<Float>(radius * scale, feather * scale, 4, opacity),
             params1: SIMD4<Float>(light, smokeIntensity, max(1.0, scale), 0)
+        )
+        layerUI[activeLayer.rawValue].append(inst)
+        if let zk = zeroKitContext {
+            registerZeroKitCustomRefractionBand(
+                zk: zk,
+                rectPt: CGRect(x: CGFloat(x - pad), y: CGFloat(y - pad), width: CGFloat(w + pad * 2.0), height: CGFloat(h + pad * 2.0))
+            )
+            if (activeLayer == .skyFront || activeLayer == .skyTop),
+               let allocator = zeroKitOrbTextureAllocator {
+                let s = max(1.0, scale)
+                let smokePadPx = ceilf(max(feather * s * 2.6, 36.0) + 4.0)
+                var originXPx = floorf(x * s - smokePadPx)
+                var originYPx = floorf(y * s - smokePadPx)
+                var maxXPx = ceilf((x + w) * s + smokePadPx)
+                var maxYPx = ceilf((y + h) * s + smokePadPx)
+                if zeroKitViewportPx.x > 1.0 && zeroKitViewportPx.y > 1.0 {
+                    originXPx = max(0, min(zeroKitViewportPx.x, originXPx))
+                    originYPx = max(0, min(zeroKitViewportPx.y, originYPx))
+                    maxXPx = max(originXPx, min(zeroKitViewportPx.x, maxXPx))
+                    maxYPx = max(originYPx, min(zeroKitViewportPx.y, maxYPx))
+                }
+                let spriteWPx = Int(maxXPx - originXPx)
+                let spriteHPx = Int(maxYPx - originYPx)
+                if spriteWPx >= 2 && spriteHPx >= 2 {
+                    let slot = zeroKitBaseOrbJobs.count + zeroKitOverlayOrbJobs.count
+                    if let smokeTex = allocator(slot, spriteWPx, spriteHPx) {
+                        zeroKitOverlayOrbJobs.append(ZeroKitOverlayOrbSpriteJob(
+                            instance: inst,
+                            texture: smokeTex,
+                            boundsPx: SIMD4<Float>(originXPx, originYPx, Float(spriteWPx), Float(spriteHPx))
+                        ))
+                        let spriteRectPt = CGRect(
+                            x: CGFloat(originXPx / s),
+                            y: CGFloat(originYPx / s),
+                            width: CGFloat(Float(spriteWPx) / s),
+                            height: CGFloat(Float(spriteHPx) / s)
+                        )
+                        let targetLayer = activeZeroKitLayer
+                        zk.withOrderedGroup(layer: targetLayer) {
+                            zk.addTexture(
+                                smokeTex,
+                                in: spriteRectPt,
+                                radiusPt: 0,
+                                contentMode: .stretch,
+                                alphaMode: .straight,
+                                nearestSampling: true,
+                                opacity: 1.0,
+                                layer: targetLayer
+                            )
+                        }
+                    }
+                }
+            } else {
+                enqueueZeroKitCustomUI(inst, isBackdropHalo: true)
+            }
+        }
+    }
+
+    private func enqueueZeroKitCustomUI(_ inst: UIInstanceGPU, isBackdropHalo: Bool) {
+        switch activeLayer {
+        case .nativeArtifact, .base:
+            zeroKitPreGlassCustomUI.append(inst)
+        case .skyBack:
+            zeroKitOverlayCustomUI.append(inst)
+        case .skyFront, .skyTop:
+            if isBackdropHalo {
+                // Sky Smoke halos bloom behind `.overlay` / `.menuOverlay` glass capsules, ribbons, text, and controls.
+                zeroKitOverlayCustomUI.append(inst)
+            } else {
+                // Living Orbs sit cleanly above Sky Capsule and Voice Mode glass and shadows.
+                zeroKitOverlayTopCustomUI.append(inst)
+            }
+        }
+    }
+
+    /// Registers a screen-space pixel band directly with ZeroKit (`registerGlassBandPx`) so custom
+    /// postGlass/overlay Mode 2 Living Orbs and Mode 4 Sky Smoke Halos ALWAYS receive a live `sceneTexture`
+    /// and 6-mip `.rgba16Float` `glassMipTexture` even when no standard `addLiquidGlass` rect was drawn.
+    private func registerZeroKitCustomRefractionBand(zk: ZeroKitCore.RenderContext, rectPt: CGRect) {
+        zk.requiresOffscreenSceneTexture = true
+        guard rectPt.width > 0.5, rectPt.height > 0.5 else { return }
+        let s = max(1.0, scale)
+        zk.registerGlassBandPx(SIMD4<Float>(
+            Float(rectPt.origin.x) * s,
+            Float(rectPt.origin.y) * s,
+            Float(rectPt.size.width) * s,
+            Float(rectPt.size.height) * s
         ))
     }
 
@@ -670,6 +862,18 @@ public final class RenderContext {
             opacity: opacity,
             clipPx: clipPx
         ))
+        if let zk = zeroKitContext {
+            zk.addTexture(
+                texture,
+                in: CGRect(x: CGFloat(x), y: CGFloat(y), width: CGFloat(w), height: CGFloat(h)),
+                radiusPt: radius,
+                contentMode: .fill,
+                alphaMode: .premultiplied,
+                opacity: opacity,
+                clipPt: zeroKitClipPt(fromPx: clipPx),
+                layer: activeZeroKitLayer
+            )
+        }
     }
 
     public func addShadowRect(
@@ -686,6 +890,17 @@ public final class RenderContext {
             params0: SIMD4<Float>(radius * scale, spread * scale, 3, opacity),
             params1: .zero
         ))
+        if let zk = zeroKitContext, opacity > 0.002, w > 0.5, h > 0.5 {
+            zk.addSoftShadow(
+                CGRect(x: CGFloat(x), y: CGFloat(y), width: CGFloat(w), height: CGFloat(h)),
+                radiusPt: radius,
+                sigmaPt: max(2.0, spread * 0.5),
+                offsetYPt: 0,
+                color: SIMD4<Float>(0, 0, 0, opacity),
+                opacity: 1.0,
+                layer: activeZeroKitLayer
+            )
+        }
     }
 
     /// Emits a Mode 2 Living Glass Canvas Orb supporting all 12 projections, physical SDF morphing,
@@ -706,7 +921,7 @@ public final class RenderContext {
                 height: CGFloat(size * scale)
             ))
         }
-        layerUI[activeLayer.rawValue].append(UIInstanceGPU(
+        let inst = UIInstanceGPU(
             rect: SIMD4<Float>(x * scale, y * scale, size * scale, size * scale),
             clipRect: clipPx,
             fillColor: SIMD4<Float>(
@@ -723,7 +938,61 @@ public final class RenderContext {
             ),
             params0: SIMD4<Float>((size * 0.5) * scale, max(0.0, min(1.0, params.morph)), 2, opacity),
             params1: SIMD4<Float>(light, max(0.0, min(1.0, params.audioLevel)), time, Float(params.projB.rawValue))
-        ))
+        )
+        layerUI[activeLayer.rawValue].append(inst)
+        if let zk = zeroKitContext {
+            if size >= 26 {
+                registerZeroKitCustomRefractionBand(
+                    zk: zk,
+                    rectPt: CGRect(x: CGFloat(x), y: CGFloat(y), width: CGFloat(size), height: CGFloat(size))
+                )
+            }
+            if let allocator = zeroKitOrbTextureAllocator {
+                let s = max(1.0, scale)
+                let padPx: Float = 4.0
+                let originXPx = floorf(x * s - padPx)
+                let originYPx = floorf(y * s - padPx)
+                let maxXPx = ceilf((x + size) * s + padPx)
+                let maxYPx = ceilf((y + size) * s + padPx)
+                let spriteWPx = max(2, Int(maxXPx - originXPx))
+                let spriteHPx = max(2, Int(maxYPx - originYPx))
+                let slot = zeroKitBaseOrbJobs.count + zeroKitOverlayOrbJobs.count
+                if let orbTex = allocator(slot, spriteWPx, spriteHPx) {
+                    let job = ZeroKitOverlayOrbSpriteJob(
+                        instance: inst,
+                        texture: orbTex,
+                        boundsPx: SIMD4<Float>(originXPx, originYPx, Float(spriteWPx), Float(spriteHPx))
+                    )
+                    if activeLayer == .nativeArtifact || activeLayer == .base {
+                        zeroKitBaseOrbJobs.append(job)
+                    } else {
+                        zeroKitOverlayOrbJobs.append(job)
+                    }
+                    let spriteRectPt = CGRect(
+                        x: CGFloat(originXPx / s),
+                        y: CGFloat(originYPx / s),
+                        width: CGFloat(Float(spriteWPx) / s),
+                        height: CGFloat(Float(spriteHPx) / s)
+                    )
+                    let targetLayer = activeZeroKitLayer
+                    zk.withOrderedGroup(layer: targetLayer) {
+                        zk.addTexture(
+                            orbTex,
+                            in: spriteRectPt,
+                            radiusPt: 0,
+                            contentMode: .stretch,
+                            alphaMode: .straight,
+                            nearestSampling: true,
+                            opacity: 1.0,
+                            clipPt: zeroKitClipPt(fromPx: clipPx),
+                            layer: targetLayer
+                        )
+                    }
+                }
+            } else {
+                enqueueZeroKitCustomUI(inst, isBackdropHalo: false)
+            }
+        }
     }
 
     /// Emits a Mode 2 Living Glass Orb from legacy 4-state `orbState` (`0=calm, 1=working, 2=waiting, 3=voiceRecording`).
@@ -757,7 +1026,7 @@ public final class RenderContext {
         guard !text.isEmpty, opacity > 0.005 else { return 0 }
         let c = SIMD4<Float>(color.x, color.y, color.z, color.w * opacity)
         let idx = activeLayer.rawValue
-        return atlas.appendGlyphQuads(
+        let advance = atlas.appendGlyphQuads(
             text: text,
             xPt: x,
             yPt: y,
@@ -770,6 +1039,21 @@ public final class RenderContext {
             into: &layerText[idx],
             pageRuns: &layerTextPageRuns[idx]
         )
+        if let zk = zeroKitContext {
+            _ = zk.drawText(
+                text,
+                xPt: x,
+                yPt: y,
+                role: Self.zeroKitFontRole(for: role),
+                sizePt: sizePt,
+                color: color,
+                opacity: opacity,
+                clipPt: zeroKitClipPt(fromPx: clipPx),
+                layer: activeZeroKitLayer,
+                vibrancy: Self.zeroKitVibrancy(for: vibrancy)
+            )
+        }
+        return advance
     }
 
     /// Draws a cached SF Symbol centered at `(cx, cy)` with GPU `drawScale` (zero re-rasterization during animations).
@@ -812,6 +1096,21 @@ public final class RenderContext {
             layerTextPageRuns[idx][lastIdx].vertexCount &+= 6
         } else {
             layerTextPageRuns[idx].append(TextPageRun(pageIndex: sym.pageIndex, vertexCount: 6, vibrancy: vibrancy))
+        }
+        if let zk = zeroKitContext {
+            _ = zk.drawSymbol(
+                name,
+                centerXPt: cx,
+                centerYPt: cy,
+                pointSize: pointSize,
+                drawScale: drawScale,
+                role: Self.zeroKitFontRole(for: role),
+                color: color,
+                opacity: opacity,
+                clipPt: zeroKitClipPt(fromPx: clipPx),
+                layer: activeZeroKitLayer,
+                vibrancy: Self.zeroKitVibrancy(for: vibrancy)
+            )
         }
         return true
     }

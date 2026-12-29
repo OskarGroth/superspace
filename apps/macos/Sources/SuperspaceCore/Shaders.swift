@@ -2633,6 +2633,46 @@ vertex UIVertexOut uiSurfaceVertex(
     return out;
 }
 
+vertex UIVertexOut uiSurfaceCroppedVertex(
+    uint vid [[vertex_id]],
+    uint iid [[instance_id]],
+    const device UIInstance *instances [[buffer(0)]],
+    constant UIPassUniforms &passU [[buffer(1)]],
+    constant float4 &spriteBoundsPx [[buffer(2)]]
+) {
+    float2 resolution = passU.resolution;
+    UIInstance inst = instances[iid];
+    float2 corner;
+    switch (vid) {
+        case 0: corner = float2(0.0, 0.0); break;
+        case 1: corner = float2(1.0, 0.0); break;
+        case 2: corner = float2(0.0, 1.0); break;
+        case 3: corner = float2(1.0, 0.0); break;
+        case 4: corner = float2(1.0, 1.0); break;
+        default: corner = float2(0.0, 1.0); break;
+    }
+    // Map sprite texture NDC [0..1]x[0..1] while preserving exact full-viewport screen coordinates so
+    // `pixelPos`, `screenUV`, `invRes`, `localPos`, `rect`, and `clipRect` match fullscreen `uiSurfaceVertex` bit-for-bit.
+    float2 px = spriteBoundsPx.xy + corner * spriteBoundsPx.zw;
+    float2 ndc = float2(
+        corner.x * 2.0 - 1.0,
+        1.0 - corner.y * 2.0
+    );
+    UIVertexOut out;
+    out.position = float4(ndc, 0.0, 1.0);
+    out.pixelPos = px;
+    out.invRes = 1.0 / max(resolution, float2(1.0));
+    out.screenUV = px * out.invRes;
+    out.localPos = px - (inst.rect.xy + inst.rect.zw * 0.5);
+    out.rect = inst.rect;
+    out.clipRect = inst.clipRect;
+    out.fillColor = inst.fillColor;
+    out.borderColor = inst.borderColor;
+    out.params0 = inst.params0;
+    out.params1 = inst.params1;
+    return out;
+}
+
 // Specialized zero-texture Mode 0 Solid / Translucent Surface + Border SDF evaluator (ZeroKit v0.4.0).
 // Shared by both `uiSolidFragment` (lean zero-texture PSO) and `uiSurfaceFragment` for bit-for-bit parity.
 inline float4 evaluateMode0SolidUI(UIVertexOut in) {

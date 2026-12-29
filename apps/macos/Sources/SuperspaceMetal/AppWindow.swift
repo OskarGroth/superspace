@@ -295,7 +295,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     private var frameIndex: Int = 0
 
     init(frame: NSRect, device: MTLDevice, state: WorkspaceState, client: SuperspaceClient) throws {
-        guard let queue = device.makeCommandQueue() else {
+        guard let queue = MetalRenderer.preferredCommandQueue(for: device) else {
             throw NSError(domain: "MetalWorkspaceView", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to create MTLCommandQueue"])
         }
         let osr = ChromiumOSRBridge(device: device, commandQueue: queue)

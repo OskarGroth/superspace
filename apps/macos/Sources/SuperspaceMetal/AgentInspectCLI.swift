@@ -107,6 +107,7 @@ enum AgentInspectCLI {
         let sceneName = (argValue("--scene", in: args) ?? "split").lowercased()
         let isLightInitial = args.contains("--light")
         let assertInvariants = args.contains("--assert-invariants")
+        let useZeroKitCompositor = args.contains("--zerokit-compositor")
         let screenshotPath = argValue("--screenshot", in: args)
         let actionsJSON = argValue("--actions", in: args)
         let includeAXTree = !args.contains("--no-ax")
@@ -164,6 +165,9 @@ enum AgentInspectCLI {
         let view = try MetalWorkspaceView(frame: win.contentLayoutRect, device: device, state: state, client: client)
         view.inHarnessMode = true
         view.suppressOverlayComposer = true
+        if useZeroKitCompositor {
+            view.renderer.useZeroKitCompositor = true
+        }
         // Strictly isolate preferences and external host side-effects before attaching or seeding.
         let inertHostDelegate = InertInspectHostDelegate()
         view.controller.preferencesURL = AppPreferences.preferencesFileURL(stateDir: tempStateDir.path)
@@ -695,7 +699,7 @@ enum AgentInspectCLI {
             ["name": "display_p3_color_space", "passed": isDisplayP3, "colorSpace": colorSpaceName],
             ["name": "has_hit_regions", "passed": !hitRegionsDTO.isEmpty, "count": hitRegionsDTO.count],
             ["name": "has_ax_tree", "passed": !includeAXTree || axTotalNodeCount > 0, "count": axTotalNodeCount],
-            ["name": "zero_atlas_resets", "passed": view.renderer.atlas.resetCount == 0, "resets": view.renderer.atlas.resetCount],
+            ["name": "zero_atlas_resets", "passed": view.renderer.activeAtlasResetCount == 0, "resets": view.renderer.activeAtlasResetCount],
             ["name": "zero_failed_diagnoses", "passed": failedDiagnoses.isEmpty, "count": failedDiagnoses.count],
             ["name": "zero_failed_actions", "passed": failedActions.isEmpty, "count": failedActions.count],
             ["name": "offline_zero_network_requests", "passed": client.scheduledNetworkRequestCount == 0, "count": client.scheduledNetworkRequestCount]
@@ -704,6 +708,7 @@ enum AgentInspectCLI {
 
         var payload: [String: Any] = [
             "scene": sceneName,
+            "compositor": view.renderer.isZeroKitCompositorActive ? "zerokit" : "legacy",
             "theme": state.lightModeTarget ? "light_opal" : "dark_obsidian",
             "viewportPt": ["w": Double(vpW), "h": Double(vpH)],
             "scale": Double(scale),
@@ -716,10 +721,10 @@ enum AgentInspectCLI {
                 "secondaryTextFieldCount": snap.scene.secondaryTextFields.count,
                 "axNodeCount": axTotalNodeCount,
                 "axRoles": Array(axRoleSet).sorted(),
-                "cachedGlyphs": view.renderer.atlas.cachedGlyphCount,
-                "atlasResets": view.renderer.atlas.resetCount,
+                "cachedGlyphs": view.renderer.activeCachedGlyphCount,
+                "atlasResets": view.renderer.activeAtlasResetCount,
                 "blurPyramidPasses": view.renderer.lastBlurPyramidPassCount,
-                "ringBufferBytes": view.renderer.totalRingBufferBytes
+                "ringBufferBytes": view.renderer.activeRingBufferBytes
             ],
             "hitRegions": hitRegionsDTO,
             "actions": actionLog,
