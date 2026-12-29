@@ -90,6 +90,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     private var windowDidEndLiveResizeObserver: NSObjectProtocol?
     private var windowDidBecomeKeyObserver: NSObjectProtocol?
     private var windowDidResignKeyObserver: NSObjectProtocol?
+    private var accessibilityDisplayOptionsObserver: NSObjectProtocol?
     private var windowWillMiniaturizeObserver: NSObjectProtocol?
     private var windowDidDeminiaturizeObserver: NSObjectProtocol?
     private var caretBlinkTimer: Timer?
@@ -4103,6 +4104,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             NotificationCenter.default.removeObserver(resignObs)
             windowDidResignKeyObserver = nil
         }
+        if let a11yObs = accessibilityDisplayOptionsObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(a11yObs)
+            accessibilityDisplayOptionsObserver = nil
+        }
         if let minObs = windowWillMiniaturizeObserver {
             NotificationCenter.default.removeObserver(minObs)
             windowWillMiniaturizeObserver = nil
@@ -4263,6 +4268,19 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             self.caretBlinkTimer?.invalidate()
             self.caretBlinkTimer = nil
             self.state.caretBlinkVisible = false
+            self.state.pressedPointPt = nil
+            self.state.markDirty()
+            self.requestRender()
+        }
+
+        state.reduceMotionEnabled = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        accessibilityDisplayOptionsObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.state.reduceMotionEnabled = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
             self.state.markDirty()
             self.requestRender()
         }
@@ -4695,6 +4713,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         if let resignObs = windowDidResignKeyObserver {
             NotificationCenter.default.removeObserver(resignObs)
             windowDidResignKeyObserver = nil
+        }
+        if let a11yObs = accessibilityDisplayOptionsObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(a11yObs)
+            accessibilityDisplayOptionsObserver = nil
         }
         if let minObs = windowWillMiniaturizeObserver {
             NotificationCenter.default.removeObserver(minObs)
@@ -5660,6 +5682,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
 
     override func mouseMoved(with event: NSEvent) {
         state.noteUserInput()
+        if state.pressedPointPt != nil {
+            state.pressedPointPt = nil
+            state.markDirty()
+        }
         let pt = convert(event.locationInWindow, from: nil)
         state.hoverPointPt = pt
         requestRender()
@@ -5736,6 +5762,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         state.noteUserInput()
         state.markDirty()
         let pt = convert(event.locationInWindow, from: nil)
+        if state.pressedPointPt != nil {
+            state.pressedPointPt = pt
+        }
         if ambientDragArmed {
             if !ambientDragMoved && hypot(pt.x - ambientDragDownPt.x, pt.y - ambientDragDownPt.y) >= 4.5 {
                 ambientDragMoved = true
@@ -5928,6 +5957,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         state.clearKeyboardFocus()
         state.markDirty()
         let pt = convert(event.locationInWindow, from: nil)
+        state.pressedPointPt = pt
 
         // Modal sheets (`⌘N` / `⌘P` / `⌘G`) capture all clicks until dismissed
         if state.newSessionSheet.isOpen || state.pairHostSheet.isOpen || state.goalLauncherSheet.isOpen {
@@ -6313,6 +6343,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     override func mouseUp(with event: NSEvent) {
+        state.pressedPointPt = nil
         if hasMarkedText(), inputContext?.handleEvent(event) == true {
             return
         }

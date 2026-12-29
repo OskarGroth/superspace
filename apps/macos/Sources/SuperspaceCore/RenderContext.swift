@@ -1,7 +1,7 @@
 import Foundation
 import CoreGraphics
 import Metal
-@_spi(ZeroKitGPU) @_spi(ZeroKitGPU) import ZeroKitCore
+@_spi(ZeroKitGPU) import ZeroKitCore
 import simd
 
 // MARK: - GPU Primitive & Pass Uniform Structs (Must match Shaders.swift 1:1)
@@ -655,6 +655,28 @@ public final class RenderContext {
         cloudRegions.append(CloudRegionGPU(
             rect: SIMD4<Float>(x * scale, y * scale, w * scale, h * scale),
             params: SIMD4<Float>(min(radius, min(w, h) * 0.5) * scale, min(1.0, opacity), 0, 0)
+        ))
+    }
+
+    /// Emits a solid rectangle strictly into the legacy `layerUI` buffer without mirroring into `zeroKitContext`.
+    /// Used when a higher-level `UIPrimitives` control delegates directly to `ZeroKitUI.MacOSControls` on `zk`
+    /// while preserving legacy fallback / PNG capture parity without double-drawing on ZeroKit.
+    public func addLegacyOnlySolidRect(
+        x: Float, y: Float, w: Float, h: Float,
+        radius: Float,
+        fill: SIMD4<Float>,
+        border: SIMD4<Float> = .zero,
+        borderWidth: Float = 0,
+        opacity: Float = 1.0,
+        clipPx: SIMD4<Float> = .zero
+    ) {
+        layerUI[activeLayer.rawValue].append(UIInstanceGPU(
+            rect: SIMD4<Float>(x * scale, y * scale, w * scale, h * scale),
+            clipRect: clipPx,
+            fillColor: fill,
+            borderColor: border,
+            params0: SIMD4<Float>(radius * scale, borderWidth * scale, 0, opacity),
+            params1: .zero
         ))
     }
 

@@ -555,41 +555,29 @@ final class IOSTextInputBridge: NSObject, IOSMetalTextInputDelegate {
             isSecureTextEntry = false
             returnKeyType = .send
         case .secondary(let id):
-            switch id {
-            case .pairHostURL:
-                keyboardType = .URL
+            let traits = SuperspaceZeroKitTheme.inputTraits(for: id)
+            switch traits.keyboardStyle {
+            case .url: keyboardType = .URL
+            case .ascii: keyboardType = .asciiCapable
+            case .default: keyboardType = .default
+            }
+            if traits.disablesAutocorrection {
                 autocorrectionType = .no
                 autocapitalizationType = .none
                 spellCheckingType = .no
-                isSecureTextEntry = false
-                returnKeyType = .next
-            case .pairHostCode:
-                keyboardType = .asciiCapable
-                autocorrectionType = .no
-                autocapitalizationType = .none
-                spellCheckingType = .no
-                isSecureTextEntry = true
-                returnKeyType = .go
-            case .goalCheckCommand, .settingsNewProfileName, .routineCheckCommand:
-                keyboardType = .asciiCapable
-                autocorrectionType = .no
-                autocapitalizationType = .none
-                spellCheckingType = .no
-                isSecureTextEntry = false
-                returnKeyType = .done
-            case .commandPaletteQuery, .commandPaletteSubAction, .settingsSearch, .findInThread, .newSessionFolderSearch, .appWindowFilter:
-                keyboardType = .default
-                autocorrectionType = .no
-                autocapitalizationType = .none
-                spellCheckingType = .no
-                isSecureTextEntry = false
-                returnKeyType = .search
-            case .newSessionPrompt, .goalObjective, .documentReviewNote, .workQuickCapture, .routinePrompt, .routineSchedule:
-                keyboardType = .default
+            } else {
                 autocorrectionType = .default
                 autocapitalizationType = .sentences
-                isSecureTextEntry = false
-                returnKeyType = .send
+                spellCheckingType = .default
+            }
+            isSecureTextEntry = traits.isSecure
+            switch traits.returnKeyStyle {
+            case .default: returnKeyType = .default
+            case .done: returnKeyType = .done
+            case .go: returnKeyType = .go
+            case .next: returnKeyType = .next
+            case .search: returnKeyType = .search
+            case .send: returnKeyType = .send
             }
         }
     }

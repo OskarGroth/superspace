@@ -770,8 +770,8 @@ public enum RoutinesSurfaceView {
         cy += segH + 10
 
         // Config Row 3: `Skip when quota tight` native ToggleSwitch row (default ON)
-        let toggleW: Float = 36
-        let toggleH: Float = 20
+        let toggleW: Float = 54
+        let toggleH: Float = 24
         let toggleX = innerX + innerW - toggleW
         let toggleY = cy + (toggleRowH - toggleH) * 0.5
         let labelMaxW = CGFloat(max(80, innerW - toggleW - 18))
@@ -809,6 +809,10 @@ public enum RoutinesSurfaceView {
         )
         let toggleRect = CGRect(x: CGFloat(toggleX), y: CGFloat(toggleY), width: CGFloat(toggleW), height: CGFloat(toggleH))
         let toggleHovered = !isTouch && (state.hoverPointPt.map { toggleRect.contains($0) } ?? false)
+        let toggleHitRect = isTouch
+            ? CGRect(x: CGFloat(toggleX - 8), y: CGFloat(cy), width: max(44, CGFloat(toggleW + 8)), height: CGFloat(max(44, toggleRowH)))
+            : toggleRect.insetBy(dx: -4, dy: -6)
+        let togglePressed = !isTouch && !composer.isSubmitting && (state.pressedPointPt.map { toggleHitRect.contains($0) } ?? false)
         _ = UIPrimitives.drawToggleSwitch(
             ctx: ctx,
             isOn: composer.skipWhenQuotaTight,
@@ -818,11 +822,13 @@ public enum RoutinesSurfaceView {
             h: toggleH,
             hovered: toggleHovered,
             opacity: alpha,
-            clipPx: clipPx
+            clipPx: clipPx,
+            id: "routine-composer-skip-quota",
+            springs: state.controlSprings,
+            isPressed: togglePressed,
+            isEnabled: !composer.isSubmitting,
+            reduceMotion: state.reduceMotionEnabled
         )
-        let toggleHitRect = isTouch
-            ? CGRect(x: CGFloat(toggleX - 8), y: CGFloat(cy), width: 44, height: CGFloat(max(44, toggleRowH)))
-            : toggleRect.insetBy(dx: -4, dy: -6)
         appendHit(
             toggleHitRect,
             action: .routineSurfaceAction(.toggleComposerSkipWhenQuotaTight),
@@ -1445,6 +1451,8 @@ public enum RoutinesSurfaceView {
         let toggleY = controlsTopY + (controlsRowH - toggleH) * 0.5
         let toggleVisualRect = CGRect(x: CGFloat(toggleX), y: CGFloat(toggleY), width: CGFloat(toggleW), height: CGFloat(toggleH))
         let toggleHovered = !isTouch && !isInFlight && (state.hoverPointPt.map { toggleVisualRect.contains($0) } ?? false)
+        let routineSwitchID = "routine-toggle-\(routine.id)"
+        state.noteTrackedRoutineSwitchID(routineSwitchID)
         _ = UIPrimitives.drawToggleSwitch(
             ctx: ctx,
             isOn: routine.enabled,
@@ -1453,8 +1461,12 @@ public enum RoutinesSurfaceView {
             w: toggleW,
             h: toggleH,
             hovered: toggleHovered,
-            opacity: isInFlight ? alpha * 0.55 : alpha,
-            clipPx: clipPx
+            opacity: alpha,
+            clipPx: clipPx,
+            id: routineSwitchID,
+            springs: state.controlSprings,
+            isEnabled: !isInFlight,
+            reduceMotion: state.reduceMotionEnabled
         )
         let toggleHit = isTouch
             ? CGRect(x: CGFloat(toggleX - 6), y: CGFloat(controlsTopY), width: 44, height: CGFloat(max(44, controlsRowH)))

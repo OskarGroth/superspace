@@ -651,6 +651,7 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
             name: UIApplication.didReceiveMemoryWarningNotification,
             object: nil
         )
+        state.reduceMotionEnabled = UIAccessibility.isReduceMotionEnabled
         nc.addObserver(
             self,
             selector: #selector(handleAccessibilityDisplayOptionChanged(_:)),
@@ -673,6 +674,7 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
     }
 
     @objc private func handleAccessibilityDisplayOptionChanged(_ note: Notification) {
+        state.reduceMotionEnabled = UIAccessibility.isReduceMotionEnabled
         state.markDirty()
         requestRender()
     }

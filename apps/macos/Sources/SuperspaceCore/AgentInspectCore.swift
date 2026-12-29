@@ -19,7 +19,8 @@ public enum TargetResolution: Equatable {
 public enum AgentInspectActionRedactor {
     public static func shouldRedactInput(fieldID: SecondaryTextFieldID?, in scene: RenderScene) -> Bool {
         guard let fieldID else { return false }
-        if fieldID == .pairHostCode || fieldID == .pairHostURL {
+        let desc = SuperspaceZeroKitTheme.descriptor(for: fieldID)
+        if desc.isSecure || desc.redactInInspector {
             return true
         }
         return scene.secondaryTextFields.first(where: { $0.id == fieldID })?.kind == .secure
