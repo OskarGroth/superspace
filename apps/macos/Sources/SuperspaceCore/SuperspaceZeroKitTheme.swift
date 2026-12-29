@@ -156,25 +156,83 @@ public enum SuperspaceZeroKitTheme {
         ])
     }
 
+    /// Platform-neutral keyboard & security traits derived directly from `ZeroKitCore.TextFieldDescriptor`
+    /// so macOS (`SuperspaceMetal`), iOS (`SuperspaceIOS`), and `--agent-inspect` share ONE canonical definition.
+    public struct SecondaryTextFieldInputTraits: Equatable, Sendable {
+        public enum KeyboardStyle: Equatable, Sendable {
+            case `default`
+            case url
+            case ascii
+        }
+        public enum ReturnKeyStyle: Equatable, Sendable {
+            case `default`
+            case done
+            case go
+            case next
+            case search
+            case send
+        }
+
+        public let multiline: Bool
+        public let isSecure: Bool
+        public let redactInInspector: Bool
+        public let isSearchField: Bool
+        public let disablesAutocorrection: Bool
+        public let keyboardStyle: KeyboardStyle
+        public let returnKeyStyle: ReturnKeyStyle
+
+        public init(from descriptor: TextFieldDescriptor) {
+            self.multiline = descriptor.multiline
+            self.isSecure = descriptor.isSecure
+            self.redactInInspector = descriptor.redactInInspector
+            self.isSearchField = descriptor.isSearchField
+            self.disablesAutocorrection = descriptor.isSecure
+                || descriptor.isSearchField
+                || descriptor.keyboardKind == .url
+                || descriptor.keyboardKind == .ascii
+            switch descriptor.keyboardKind {
+            case .url:
+                self.keyboardStyle = .url
+            case .ascii:
+                self.keyboardStyle = .ascii
+            case .default, .email, .number, .webSearch:
+                self.keyboardStyle = .default
+            }
+            switch descriptor.returnKeyKind {
+            case .default: self.returnKeyStyle = .default
+            case .done: self.returnKeyStyle = .done
+            case .go: self.returnKeyStyle = .go
+            case .next: self.returnKeyStyle = .next
+            case .search: self.returnKeyStyle = .search
+            case .send: self.returnKeyStyle = .send
+            }
+        }
+    }
+
+    /// Returns platform-neutral input traits derived directly from `descriptor(for:)`.
+    public static func inputTraits(for fieldID: SecondaryTextFieldID) -> SecondaryTextFieldInputTraits {
+        SecondaryTextFieldInputTraits(from: descriptor(for: fieldID))
+    }
+
     /// Builds a canonical `ZeroKitCore.TextFieldDescriptor` corresponding to any `SecondaryTextFieldID`.
     public static func descriptor(for fieldID: SecondaryTextFieldID) -> TextFieldDescriptor {
         switch fieldID {
         case .commandPaletteQuery:
             return TextFieldDescriptor(id: fieldID.rawValue, label: "Command Palette", placeholder: "Type a command…", isSearchField: true, keyboardKind: .webSearch, returnKeyKind: .search)
         case .commandPaletteSubAction:
-            return TextFieldDescriptor(id: fieldID.rawValue, label: "Action Filter", placeholder: "Filter actions…", isSearchField: true, keyboardKind: .webSearch, returnKeyKind: .done)
+            return TextFieldDescriptor(id: fieldID.rawValue, label: "Action Filter", placeholder: "Filter actions…", isSearchField: true, keyboardKind: .webSearch, returnKeyKind: .search)
         case .settingsSearch:
             return TextFieldDescriptor(id: fieldID.rawValue, label: "Search Settings", placeholder: "Search settings…", isSearchField: true, keyboardKind: .webSearch, returnKeyKind: .search)
         case .settingsNewProfileName:
-            return TextFieldDescriptor(id: fieldID.rawValue, label: "Profile Name", placeholder: "work", returnKeyKind: .done)
+            return TextFieldDescriptor(id: fieldID.rawValue, label: "Profile Name", placeholder: "work", keyboardKind: .ascii, returnKeyKind: .done)
         case .findInThread:
             return TextFieldDescriptor(id: fieldID.rawValue, label: "Find in Thread", placeholder: "Find…", isSearchField: true, keyboardKind: .webSearch, returnKeyKind: .search)
         case .appWindowFilter:
             return TextFieldDescriptor(id: fieldID.rawValue, label: "Filter Windows", placeholder: "Filter windows…", isSearchField: true, keyboardKind: .webSearch, returnKeyKind: .search)
         case .documentReviewNote:
-            return TextFieldDescriptor(id: fieldID.rawValue, label: "Review Feedback", placeholder: "Add feedback…", multiline: true, returnKeyKind: .default)
+            return TextFieldDescriptor(id: fieldID.rawValue, label: "Review Feedback", placeholder: "Add feedback…", multiline: true, returnKeyKind: .send)
         case .newSessionFolderSearch:
-            return TextFieldDescriptor(id: fieldID.rawValue, label: "Folder Search", placeholder: "Filter folders…", isSearchField: true, keyboardKind: .webSearch, returnKeyKind: .next)
+            return TextFieldDescriptor(id: fieldID.rawValue, label: "Folder Search", placeholder: "Filter folders…", isSearchField: true, keyboardKind: .webSearch, returnKeyKind: .search)
         case .newSessionPrompt:
             return TextFieldDescriptor(id: fieldID.rawValue, label: "Initial Prompt", placeholder: "Describe what to build…", multiline: true, returnKeyKind: .send)
         case .pairHostURL:
@@ -182,15 +240,15 @@ public enum SuperspaceZeroKitTheme {
         case .pairHostCode:
             return TextFieldDescriptor(id: fieldID.rawValue, label: "Pairing Code", placeholder: "6-digit code", isSecure: true, redactInInspector: true, fontRole: .mono, keyboardKind: .ascii, returnKeyKind: .go)
         case .goalObjective:
-            return TextFieldDescriptor(id: fieldID.rawValue, label: "Goal Objective", placeholder: "What does done look like?", multiline: true, returnKeyKind: .default)
+            return TextFieldDescriptor(id: fieldID.rawValue, label: "Goal Objective", placeholder: "What does done look like?", multiline: true, returnKeyKind: .send)
         case .goalCheckCommand:
-            return TextFieldDescriptor(id: fieldID.rawValue, label: "Verification Command", placeholder: "npm test", fontRole: .mono, keyboardKind: .ascii, returnKeyKind: .go)
+            return TextFieldDescriptor(id: fieldID.rawValue, label: "Verification Command", placeholder: "npm test", fontRole: .mono, keyboardKind: .ascii, returnKeyKind: .done)
         case .workQuickCapture:
-            return TextFieldDescriptor(id: fieldID.rawValue, label: "Quick Capture", placeholder: "Capture a task…", returnKeyKind: .done)
+            return TextFieldDescriptor(id: fieldID.rawValue, label: "Quick Capture", placeholder: "Capture a task…", returnKeyKind: .send)
         case .routinePrompt:
-            return TextFieldDescriptor(id: fieldID.rawValue, label: "Routine Prompt", placeholder: "What should run?", returnKeyKind: .next)
+            return TextFieldDescriptor(id: fieldID.rawValue, label: "Routine Prompt", placeholder: "What should run?", returnKeyKind: .send)
         case .routineSchedule:
-            return TextFieldDescriptor(id: fieldID.rawValue, label: "Routine Schedule", placeholder: "0 9 * * 1-5", fontRole: .mono, keyboardKind: .ascii, returnKeyKind: .next)
+            return TextFieldDescriptor(id: fieldID.rawValue, label: "Routine Schedule", placeholder: "0 9 * * 1-5", returnKeyKind: .send)
         case .routineCheckCommand:
             return TextFieldDescriptor(id: fieldID.rawValue, label: "Routine Check", placeholder: "Optional command", fontRole: .mono, keyboardKind: .ascii, returnKeyKind: .done)
         }

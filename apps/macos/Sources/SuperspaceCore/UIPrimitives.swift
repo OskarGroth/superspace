@@ -1,5 +1,6 @@
 import Foundation
 import CoreGraphics
+import ZeroKitUI
 import simd
 
 // MARK: - Quiet Button Tone
@@ -711,9 +712,13 @@ public enum UIPrimitives {
 
     // MARK: - Structured Settings & Adaptive Flow Primitives
 
-    /// Draws an Apple-quiet monochrome toggle switch (`36×20pt` pill, `borderWidth: 0`).
-    /// Dark Obsidian: crisp white track with obsidian thumb when on; quiet translucent track when off.
-    /// Light Opal: crisp obsidian track with white thumb when on; quiet graphite wash when off.
+    /// Draws an Apple-quiet monochrome toggle switch with 120 Hz velocity-preserving spring travel.
+    ///
+    /// When `ctx.zeroKitContext` is active, an `id` is supplied, `opacity >= 0.99`, and the slot is
+    /// native macOS 27 size (`>= 54×24pt`), delegates directly to `ZeroKitUI.MacOSControls.drawSwitch`
+    /// (inheriting `SuperspaceZeroKitTheme.obsidianOpal`, continuous squircle pill, shadow, and Mode 7
+    /// Liquid Glass `LiftLayer` lens on press) while keeping a legacy-only fallback for PNG/legacy paths.
+    /// Compact (`36×20pt`) or mid-fade switches render spring-interpolated Obsidian/Light Opal geometry.
     @discardableResult
     public static func drawToggleSwitch(
         ctx: RenderContext,
@@ -724,63 +729,237 @@ public enum UIPrimitives {
         h: Float = 20,
         hovered: Bool = false,
         opacity: Float = 1.0,
-        clipPx: SIMD4<Float> = .zero
+        clipPx: SIMD4<Float> = .zero,
+        id: String? = nil,
+        springs: ControlStateStore? = nil,
+        isPressed: Bool = false,
+        isEnabled: Bool = true,
+        reduceMotion: Bool = false
     ) -> CGRect {
+        let switchRect = CGRect(x: CGFloat(x), y: CGFloat(y), width: CGFloat(w), height: CGFloat(h))
+        let effectiveReduceMotion = reduceMotion || (ctx.zeroKitContext?.reduceMotion ?? false)
+        let progress: Float
+        if let id, let springs {
+            progress = springs.resolveSwitchProgress(id: id, isOn: isOn, reduceMotion: effectiveReduceMotion)
+        } else {
+            progress = isOn ? 1.0 : 0.0
+        }
+
+        let usedZeroKitNative: Bool
+        if let zk = ctx.zeroKitContext,
+           let id,
+           opacity >= 0.99,
+           w >= 54.0,
+           h >= 24.0 {
+            _ = MacOSControls.drawSwitch(
+                into: zk,
+                id: id,
+                rect: switchRect,
+                isOn: isOn,
+                progress: springs == nil ? progress : nil,
+                isPressed: isPressed && isEnabled,
+                isEnabled: isEnabled,
+                state: springs,
+                clipPt: ctx.zeroKitClipPt(fromPx: clipPx),
+                layer: ctx.activeZeroKitLayer
+            )
+            usedZeroKitNative = true
+        } else {
+            usedZeroKitNative = false
+        }
+
         let pal = ctx.pal
         let radius = h * 0.5
-        let trackFill: SIMD4<Float>
-        if isOn {
-            trackFill = mixColor(
-                SIMD4<Float>(0.94, 0.95, 0.97, hovered ? 1.0 : 0.92),
-                SIMD4<Float>(0.11, 0.11, 0.13, hovered ? 0.98 : 0.90),
-                pal.light
-            )
-        } else {
-            trackFill = mixColor(
-                SIMD4<Float>(1.0, 1.0, 1.0, hovered ? 0.18 : 0.12),
-                SIMD4<Float>(0.07, 0.07, 0.08, hovered ? 0.16 : 0.11),
-                pal.light
-            )
-        }
-        ctx.addSolidRect(
-            x: x, y: y, w: w, h: h,
-            radius: radius,
-            fill: trackFill,
-            border: .zero,
-            borderWidth: 0,
-            opacity: opacity,
-            clipPx: clipPx
+        let effectiveHover = hovered && isEnabled
+        let offTrack = mixColor(
+            SIMD4<Float>(1.0, 1.0, 1.0, effectiveHover ? 0.18 : 0.12),
+            SIMD4<Float>(0.07, 0.07, 0.08, effectiveHover ? 0.16 : 0.11),
+            pal.light
         )
+        let onTrack = mixColor(
+            SIMD4<Float>(0.94, 0.95, 0.97, effectiveHover ? 1.0 : 0.92),
+            SIMD4<Float>(0.11, 0.11, 0.13, effectiveHover ? 0.98 : 0.90),
+            pal.light
+        )
+        let trackFill = mixColor(offTrack, onTrack, progress)
 
-        let inset: Float = 2.5
+        let inset: Float = max(2.0, min(2.5, h * 0.125))
         let knobSize = max(8, h - inset * 2)
-        let knobX = isOn ? (x + w - inset - knobSize) : (x + inset)
+        let knobTravel = max(0, w - inset * 2 - knobSize)
+        let knobX = x + inset + knobTravel * progress
         let knobY = y + inset
-        let knobFill: SIMD4<Float>
-        if isOn {
-            knobFill = mixColor(
-                SIMD4<Float>(0.06, 0.06, 0.08, 0.98),
-                SIMD4<Float>(0.99, 0.99, 1.00, 0.99),
-                pal.light
+        let offKnob = mixColor(
+            SIMD4<Float>(0.94, 0.95, 0.97, 0.88),
+            SIMD4<Float>(1.00, 1.00, 1.00, 0.95),
+            pal.light
+        )
+        let onKnob = mixColor(
+            SIMD4<Float>(0.06, 0.06, 0.08, 0.98),
+            SIMD4<Float>(0.99, 0.99, 1.00, 0.99),
+            pal.light
+        )
+        let knobFill = mixColor(offKnob, onKnob, progress)
+        let effOpacity = isEnabled ? opacity : opacity * 0.55
+
+        if usedZeroKitNative {
+            ctx.addLegacyOnlySolidRect(
+                x: x, y: y, w: w, h: h,
+                radius: radius,
+                fill: trackFill,
+                border: .zero,
+                borderWidth: 0,
+                opacity: effOpacity,
+                clipPx: clipPx
+            )
+            ctx.addLegacyOnlySolidRect(
+                x: knobX, y: knobY, w: knobSize, h: knobSize,
+                radius: knobSize * 0.5,
+                fill: knobFill,
+                border: .zero,
+                borderWidth: 0,
+                opacity: effOpacity,
+                clipPx: clipPx
             )
         } else {
-            knobFill = mixColor(
-                SIMD4<Float>(0.94, 0.95, 0.97, 0.88),
-                SIMD4<Float>(1.00, 1.00, 1.00, 0.95),
-                pal.light
+            ctx.addSolidRect(
+                x: x, y: y, w: w, h: h,
+                radius: radius,
+                fill: trackFill,
+                border: .zero,
+                borderWidth: 0,
+                opacity: effOpacity,
+                clipPx: clipPx
+            )
+            ctx.addSolidRect(
+                x: knobX, y: knobY, w: knobSize, h: knobSize,
+                radius: knobSize * 0.5,
+                fill: knobFill,
+                border: .zero,
+                borderWidth: 0,
+                opacity: effOpacity,
+                clipPx: clipPx
             )
         }
-        ctx.addSolidRect(
-            x: knobX, y: knobY, w: knobSize, h: knobSize,
-            radius: knobSize * 0.5,
-            fill: knobFill,
-            border: .zero,
-            borderWidth: 0,
-            opacity: opacity,
-            clipPx: clipPx
-        )
 
-        return CGRect(x: CGFloat(x), y: CGFloat(y), width: CGFloat(w), height: CGFloat(h))
+        return switchRect
+    }
+
+    /// Draws a native macOS 8-spoke GPU SDF activity spinner via `ZeroKitUI.MacOSControls.drawSpinner`
+    /// when `ctx.zeroKitContext` is active, with a quiet pulsing dot fallback for legacy encodes.
+    public static func drawActivitySpinner(
+        ctx: RenderContext,
+        x: Float,
+        y: Float,
+        size: Float = 14,
+        phaseSeconds: Float,
+        color: SIMD4<Float>? = nil,
+        opacity: Float = 1.0,
+        clipPx: SIMD4<Float> = .zero
+    ) {
+        guard size > 2, opacity > 0.01 else { return }
+        let resolvedColor = color ?? ctx.pal.textMuted
+        let rect = CGRect(x: CGFloat(x), y: CGFloat(y), width: CGFloat(size), height: CGFloat(size))
+        let pulse = 0.55 + 0.45 * sinf(phaseSeconds * 5.0)
+        let dotSz = max(3.0, size * 0.36)
+        let dotX = x + (size - dotSz) * 0.5
+        let dotY = y + (size - dotSz) * 0.5
+        if let zk = ctx.zeroKitContext {
+            MacOSControls.drawSpinner(
+                into: zk,
+                rect: rect,
+                phaseSeconds: phaseSeconds,
+                color: resolvedColor,
+                opacity: opacity,
+                clipPt: ctx.zeroKitClipPt(fromPx: clipPx),
+                layer: ctx.activeZeroKitLayer
+            )
+            ctx.addLegacyOnlySolidRect(
+                x: dotX, y: dotY, w: dotSz, h: dotSz,
+                radius: dotSz * 0.5,
+                fill: resolvedColor,
+                opacity: opacity * pulse,
+                clipPx: clipPx
+            )
+        } else {
+            ctx.addSolidRect(
+                x: dotX, y: dotY, w: dotSz, h: dotSz,
+                radius: dotSz * 0.5,
+                fill: resolvedColor,
+                opacity: opacity * pulse,
+                clipPx: clipPx
+            )
+        }
+    }
+
+    /// Draws a monochrome determinate progress bar backed by `ZeroKitUI.MacOSControls.drawProgressBar`
+    /// (themed by `SuperspaceZeroKitTheme.obsidianOpal`) with legacy/mid-fade fallback parity.
+    public static func drawProgressBar(
+        ctx: RenderContext,
+        x: Float,
+        y: Float,
+        w: Float,
+        h: Float = 8,
+        progress: Float,
+        opacity: Float = 1.0,
+        clipPx: SIMD4<Float> = .zero
+    ) {
+        guard w > 6, h > 2, opacity > 0.01 else { return }
+        let clamped = max(0.0, min(1.0, progress.isFinite ? progress : 0.0))
+        let rect = CGRect(x: CGFloat(x), y: CGFloat(y), width: CGFloat(w), height: CGFloat(h))
+        let pal = ctx.pal
+        let trackFill = mixColor(
+            SIMD4<Float>(1.0, 1.0, 1.0, 0.12),
+            SIMD4<Float>(0.07, 0.07, 0.09, 0.10),
+            pal.light
+        )
+        let activeFill = mixColor(
+            SIMD4<Float>(0.925, 0.935, 0.955, 0.96),
+            SIMD4<Float>(0.095, 0.100, 0.115, 0.95),
+            pal.light
+        )
+        let fillW = clamped > 0.005 ? min(w, max(h, w * clamped)) : 0
+        if let zk = ctx.zeroKitContext, opacity >= 0.99 {
+            MacOSControls.drawProgressBar(
+                into: zk,
+                rect: rect,
+                progress: clamped,
+                clipPt: ctx.zeroKitClipPt(fromPx: clipPx),
+                layer: ctx.activeZeroKitLayer
+            )
+            ctx.addLegacyOnlySolidRect(
+                x: x, y: y, w: w, h: h,
+                radius: h * 0.5,
+                fill: trackFill,
+                opacity: opacity,
+                clipPx: clipPx
+            )
+            if fillW > 0 {
+                ctx.addLegacyOnlySolidRect(
+                    x: x, y: y, w: fillW, h: h,
+                    radius: h * 0.5,
+                    fill: activeFill,
+                    opacity: opacity,
+                    clipPx: clipPx
+                )
+            }
+        } else {
+            ctx.addSolidRect(
+                x: x, y: y, w: w, h: h,
+                radius: h * 0.5,
+                fill: trackFill,
+                opacity: opacity,
+                clipPx: clipPx
+            )
+            if fillW > 0 {
+                ctx.addSolidRect(
+                    x: x, y: y, w: fillW, h: h,
+                    radius: h * 0.5,
+                    fill: activeFill,
+                    opacity: opacity,
+                    clipPx: clipPx
+                )
+            }
+        }
     }
 
     /// Draws a borderless Gestalt flat tonal group container (`radius: 12`, `borderWidth: 0`)

@@ -5,7 +5,7 @@ import QuartzCore
 import CoreGraphics
 import ImageIO
 import UniformTypeIdentifiers
-@_spi(ZeroKitGPU) @_spi(ZeroKitGPU) import ZeroKitCore
+@_spi(ZeroKitGPU) import ZeroKitCore
 import simd
 
 // MARK: - High-Efficiency 120Hz Metal Compositor (Strictly Read-Only GPU Encoder)
@@ -68,9 +68,6 @@ public final class MetalRenderer {
     public let timingRing = FrameTimingRing(capacity: 128)
     /// Routes contiguous Mode 0 solid/border UI batches through the lean zero-texture `uiSolidPipeline` PSO (ZeroKit v0.4.0).
     public var allowFastSolidUIPath: Bool = true
-    /// Enables Backdrop-style rendering through `ZeroKitCore.Compositor` + `SuperspaceCompositorExtension`
-    /// (`hooks.background`, `hooks.preGlass`, `hooks.postGlass`) + `ZeroKitUI` controls.
-    /// Opt-in via property, `SUPERSPACE_ZEROKIT_COMPOSITOR=1`, or `--agent-inspect --zerokit-compositor`.
     /// Routes frame encoding through `ZeroKitCore.Compositor` + `SuperspaceCompositorExtension` by default.
     /// Opt-out escape hatches during soak: `SUPERSPACE_LEGACY_COMPOSITOR=1`, `SUPERSPACE_ZEROKIT_COMPOSITOR=0`,
     /// or `--legacy-compositor` in CLI inspection.
@@ -906,7 +903,8 @@ public final class MetalRenderer {
                 viewportPt: CGSize(width: CGFloat(max(4, windowW)), height: CGFloat(max(4, windowH))),
                 scale: max(1.0, scale),
                 isLightMode: Float(clamp01(state.themeSpring.position)) > 0.5,
-                time: Float(state.elapsedTime)
+                time: Float(state.elapsedTime),
+                reduceMotion: state.reduceMotionEnabled
             )
             zk.skipDefaultBackdrop = true
             ctx.zeroKitContext = zk

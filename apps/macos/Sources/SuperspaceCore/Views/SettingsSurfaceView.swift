@@ -1144,7 +1144,7 @@ public enum SettingsSurfaceView {
         let isNarrowCard = (contentW < 340)
         switch id {
         case .fiveFingerExpose, .autoCheckUpdates, .voiceHoldToTalk, .voiceAutoSend, .hostAllowDesktopMode, .hostMLXPointer, .advancedHud:
-            return (36, 20)
+            return (54, 24)
         case .ambientAutoTuck:
             return (min(238, innerW), 28)
         case .softwareUpdate:
@@ -1396,9 +1396,23 @@ public enum SettingsSurfaceView {
             case .checking:
                 let lbl = "Checking…"
                 let lw = Float(atlas.measureWidth(text: lbl, role: .medium, sizePt: 11.5))
+                let spinSz: Float = 13
+                let gap: Float = 6
+                let totalW = spinSz + gap + lw
+                let startX = cx + max(0, cw - totalW)
+                UIPrimitives.drawActivitySpinner(
+                    ctx: ctx,
+                    x: startX,
+                    y: cy + (ch - spinSz) * 0.5,
+                    size: spinSz,
+                    phaseSeconds: Float(state.elapsedTime),
+                    color: pal.textMuted,
+                    opacity: alpha * 0.88,
+                    clipPx: clipPx
+                )
                 ctx.drawLine(
                     lbl,
-                    x: cx + max(0, cw - lw),
+                    x: startX + spinSz + gap,
                     y: cy + (ch - 14.0) * 0.5,
                     role: .medium,
                     sizePt: 11.5,
@@ -1437,21 +1451,35 @@ public enum SettingsSurfaceView {
                 appendHit(notesRect, .openUpdateReleaseNotes, clipBounds, .button, "Release Notes for v\(manifest.version)")
 
             case .downloading(let manifest, let progress):
-                let pct = Int((max(0.0, min(1.0, progress)) * 100.0).rounded())
+                let clampedProgress = Float(max(0.0, min(1.0, progress)))
+                let pct = Int((clampedProgress * 100.0).rounded())
                 let statusLbl = "Downloading \(pct)%"
                 let notesW: Float = twoRows ? cw : 98
                 let gap: Float = 6
                 let statusMaxW = twoRows ? cw : max(80, cw - notesW - gap)
-                let fitted = atlas.truncateSingleLine(text: statusLbl, role: .medium, sizePt: 11.5, maxWidthPt: CGFloat(statusMaxW))
-                let sw = Float(atlas.measureWidth(text: fitted, role: .medium, sizePt: 11.5))
+                let fitted = atlas.truncateSingleLine(text: statusLbl, role: .medium, sizePt: 11.0, maxWidthPt: CGFloat(statusMaxW))
+                let sw = Float(atlas.measureWidth(text: fitted, role: .medium, sizePt: 11.0))
+                let statusX = twoRows ? cx : (cx + max(0, statusMaxW - sw))
                 ctx.drawLine(
                     fitted,
-                    x: twoRows ? cx : (cx + max(0, statusMaxW - sw)),
-                    y: cy + ((twoRows ? 26 : ch) - 14.0) * 0.5,
+                    x: statusX,
+                    y: cy + 1.0,
                     role: .medium,
-                    sizePt: 11.5,
+                    sizePt: 11.0,
                     color: pal.textMuted,
                     opacity: alpha * 0.88,
+                    clipPx: clipPx
+                )
+                let barW = min(statusMaxW, max(64, sw))
+                let barX = twoRows ? cx : (cx + max(0, statusMaxW - barW))
+                UIPrimitives.drawProgressBar(
+                    ctx: ctx,
+                    x: barX,
+                    y: cy + 17.0,
+                    w: barW,
+                    h: 6.0,
+                    progress: clampedProgress,
+                    opacity: alpha,
                     clipPx: clipPx
                 )
                 let notesX = twoRows ? cx : (cx + statusMaxW + gap)
@@ -1478,10 +1506,25 @@ public enum SettingsSurfaceView {
                 let gap: Float = 6
                 let statusMaxW = twoRows ? cw : max(80, cw - notesW - gap)
                 let sw = Float(atlas.measureWidth(text: statusLbl, role: .medium, sizePt: 11.5))
+                let spinSz: Float = 13
+                let spinGap: Float = 6
+                let rowH: Float = twoRows ? 26 : ch
+                let totalStatusW = spinSz + spinGap + sw
+                let statusStartX = twoRows ? cx : (cx + max(0, statusMaxW - totalStatusW))
+                UIPrimitives.drawActivitySpinner(
+                    ctx: ctx,
+                    x: statusStartX,
+                    y: cy + (rowH - spinSz) * 0.5,
+                    size: spinSz,
+                    phaseSeconds: Float(state.elapsedTime),
+                    color: pal.textMuted,
+                    opacity: alpha * 0.90,
+                    clipPx: clipPx
+                )
                 ctx.drawLine(
                     statusLbl,
-                    x: twoRows ? cx : (cx + max(0, statusMaxW - sw)),
-                    y: cy + ((twoRows ? 26 : ch) - 14.0) * 0.5,
+                    x: statusStartX + spinSz + spinGap,
+                    y: cy + (rowH - 14.0) * 0.5,
                     role: .medium,
                     sizePt: 11.5,
                     color: pal.textMuted,
@@ -1534,24 +1577,34 @@ public enum SettingsSurfaceView {
             }
 
         case .autoCheckUpdates:
+            let swHit = CGRect(x: CGFloat(cx), y: CGFloat(cy), width: CGFloat(cw), height: CGFloat(ch)).insetBy(dx: -4, dy: -4)
             let rect = UIPrimitives.drawToggleSwitch(
                 ctx: ctx,
                 isOn: state.autoCheckUpdates,
-                x: cx, y: cy, w: 36, h: 20,
+                x: cx, y: cy, w: cw, h: ch,
                 hovered: isHovered(rowRect),
                 opacity: alpha,
-                clipPx: clipPx
+                clipPx: clipPx,
+                id: "settings-switch-autoCheckUpdates",
+                springs: state.controlSprings,
+                isPressed: state.pressedPointPt.map { swHit.contains($0) } ?? false,
+                reduceMotion: state.reduceMotionEnabled
             )
             appendHit(rect.insetBy(dx: -4, dy: -4), .toggleAutoCheckUpdates, clipBounds, .switchToggle(isOn: state.autoCheckUpdates), "Check for Updates Automatically")
 
         case .fiveFingerExpose:
+            let swHit = CGRect(x: CGFloat(cx), y: CGFloat(cy), width: CGFloat(cw), height: CGFloat(ch)).insetBy(dx: -4, dy: -4)
             let rect = UIPrimitives.drawToggleSwitch(
                 ctx: ctx,
                 isOn: state.fiveFingerSpaceGesture,
-                x: cx, y: cy, w: 36, h: 20,
+                x: cx, y: cy, w: cw, h: ch,
                 hovered: isHovered(rowRect),
                 opacity: alpha,
-                clipPx: clipPx
+                clipPx: clipPx,
+                id: "settings-switch-fiveFingerExpose",
+                springs: state.controlSprings,
+                isPressed: state.pressedPointPt.map { swHit.contains($0) } ?? false,
+                reduceMotion: state.reduceMotionEnabled
             )
             appendHit(rect.insetBy(dx: -4, dy: -4), .toggleFiveFingerSpaceGesture, clipBounds, .switchToggle(isOn: state.fiveFingerSpaceGesture), "5-finger Exposé")
 
@@ -1854,13 +1907,18 @@ public enum SettingsSurfaceView {
 
         // MARK: Voice
         case .voiceHoldToTalk:
+            let swHit = CGRect(x: CGFloat(cx), y: CGFloat(cy), width: CGFloat(cw), height: CGFloat(ch)).insetBy(dx: -4, dy: -4)
             let rect = UIPrimitives.drawToggleSwitch(
                 ctx: ctx,
                 isOn: state.voiceHoldToTalkEnabled,
-                x: cx, y: cy, w: 36, h: 20,
+                x: cx, y: cy, w: cw, h: ch,
                 hovered: isHovered(rowRect),
                 opacity: alpha,
-                clipPx: clipPx
+                clipPx: clipPx,
+                id: "settings-switch-voiceHoldToTalk",
+                springs: state.controlSprings,
+                isPressed: state.pressedPointPt.map { swHit.contains($0) } ?? false,
+                reduceMotion: state.reduceMotionEnabled
             )
             appendHit(rect.insetBy(dx: -4, dy: -4), .setVoiceHoldToTalk(!state.voiceHoldToTalkEnabled), clipBounds, .switchToggle(isOn: state.voiceHoldToTalkEnabled), "Hold to Talk")
 
@@ -1888,13 +1946,18 @@ public enum SettingsSurfaceView {
             }
 
         case .voiceAutoSend:
+            let swHit = CGRect(x: CGFloat(cx), y: CGFloat(cy), width: CGFloat(cw), height: CGFloat(ch)).insetBy(dx: -4, dy: -4)
             let rect = UIPrimitives.drawToggleSwitch(
                 ctx: ctx,
                 isOn: state.voiceAutoSend,
-                x: cx, y: cy, w: 36, h: 20,
+                x: cx, y: cy, w: cw, h: ch,
                 hovered: isHovered(rowRect),
                 opacity: alpha,
-                clipPx: clipPx
+                clipPx: clipPx,
+                id: "settings-switch-voiceAutoSend",
+                springs: state.controlSprings,
+                isPressed: state.pressedPointPt.map { swHit.contains($0) } ?? false,
+                reduceMotion: state.reduceMotionEnabled
             )
             appendHit(rect.insetBy(dx: -4, dy: -4), .setVoiceAutoSend(!state.voiceAutoSend), clipBounds, .switchToggle(isOn: state.voiceAutoSend), "Auto-send After Speaking")
 
@@ -2207,13 +2270,18 @@ public enum SettingsSurfaceView {
             appendHit(permRect, .openDesktopPermissions, clipBounds, .button, "Desktop Permissions…")
 
         case .hostAllowDesktopMode:
+            let swHit = CGRect(x: CGFloat(cx), y: CGFloat(cy), width: CGFloat(cw), height: CGFloat(ch)).insetBy(dx: -4, dy: -4)
             let rect = UIPrimitives.drawToggleSwitch(
                 ctx: ctx,
                 isOn: state.allowDesktopMode,
-                x: cx, y: cy, w: 36, h: 20,
+                x: cx, y: cy, w: cw, h: ch,
                 hovered: isHovered(rowRect),
                 opacity: alpha,
-                clipPx: clipPx
+                clipPx: clipPx,
+                id: "settings-switch-hostAllowDesktopMode",
+                springs: state.controlSprings,
+                isPressed: state.pressedPointPt.map { swHit.contains($0) } ?? false,
+                reduceMotion: state.reduceMotionEnabled
             )
             appendHit(
                 rect.insetBy(dx: -4, dy: -4),
@@ -2224,13 +2292,18 @@ public enum SettingsSurfaceView {
             )
 
         case .hostMLXPointer:
+            let swHit = CGRect(x: CGFloat(cx), y: CGFloat(cy), width: CGFloat(cw), height: CGFloat(ch)).insetBy(dx: -4, dy: -4)
             let rect = UIPrimitives.drawToggleSwitch(
                 ctx: ctx,
                 isOn: state.mlxPointerEnabled,
-                x: cx, y: cy, w: 36, h: 20,
+                x: cx, y: cy, w: cw, h: ch,
                 hovered: isHovered(rowRect),
                 opacity: alpha,
-                clipPx: clipPx
+                clipPx: clipPx,
+                id: "settings-switch-hostMLXPointer",
+                springs: state.controlSprings,
+                isPressed: state.pressedPointPt.map { swHit.contains($0) } ?? false,
+                reduceMotion: state.reduceMotionEnabled
             )
             appendHit(
                 rect.insetBy(dx: -4, dy: -4),
@@ -2269,13 +2342,18 @@ public enum SettingsSurfaceView {
 
         // MARK: Advanced
         case .advancedHud:
+            let swHit = CGRect(x: CGFloat(cx), y: CGFloat(cy), width: CGFloat(cw), height: CGFloat(ch)).insetBy(dx: -4, dy: -4)
             let rect = UIPrimitives.drawToggleSwitch(
                 ctx: ctx,
                 isOn: state.showHud,
-                x: cx, y: cy, w: 36, h: 20,
+                x: cx, y: cy, w: cw, h: ch,
                 hovered: isHovered(rowRect),
                 opacity: alpha,
-                clipPx: clipPx
+                clipPx: clipPx,
+                id: "settings-switch-advancedHud",
+                springs: state.controlSprings,
+                isPressed: state.pressedPointPt.map { swHit.contains($0) } ?? false,
+                reduceMotion: state.reduceMotionEnabled
             )
             appendHit(rect.insetBy(dx: -4, dy: -4), .toggleHud, clipBounds, .switchToggle(isOn: state.showHud), "120Hz HUD")
 

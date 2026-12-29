@@ -100,7 +100,7 @@ extension MetalWorkspaceView: NSMenuItemValidation {
     }
 
     func isSecondaryFieldMultiline(_ id: SecondaryTextFieldID) -> Bool {
-        id == .documentReviewNote || id == .newSessionPrompt || id == .goalObjective
+        SuperspaceZeroKitTheme.descriptor(for: id).multiline
     }
 
     /// Reuses the cached `TextEditorLayout` on `RenderedSecondaryTextField` whenever text & width match,

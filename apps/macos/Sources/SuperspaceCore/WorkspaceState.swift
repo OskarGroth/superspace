@@ -1,5 +1,6 @@
 import Foundation
 import CoreGraphics
+import ZeroKitUI
 
 public enum WindowPresentationMode: String, CaseIterable, Codable, Equatable, Sendable {
     /// Standard movable macOS desktop window.
@@ -3853,6 +3854,27 @@ public final class WorkspaceState: @unchecked Sendable {
     }
     /// Most recent pointer coordinate in flipped window points (nil when pointer leaves window), used for hover highlights.
     public var hoverPointPt: CGPoint? = nil
+    /// Active mouse-down coordinate in flipped window points (nil when released or window resigns key), driving ZeroKit `LiftLayer` glass press feedback.
+    public var pressedPointPt: CGPoint? = nil
+    /// Shared 120 Hz velocity-preserving spring store for `ZeroKitUI.MacOSControls` switches and sliders.
+    public let controlSprings = ControlStateStore()
+    /// Mirrors macOS `NSWorkspace.accessibilityDisplayShouldReduceMotion` / iOS `UIAccessibility.isReduceMotionEnabled`.
+    public var reduceMotionEnabled: Bool = false
+    /// Active routine switch spring IDs tracked for automatic pruning when routines are deleted or hosts switch.
+    private var trackedRoutineSwitchIDs: Set<String> = []
+
+    public func noteTrackedRoutineSwitchID(_ id: String) {
+        trackedRoutineSwitchIDs.insert(id)
+    }
+
+    public func pruneRoutineControlSprings() {
+        guard !trackedRoutineSwitchIDs.isEmpty else { return }
+        let activeIDs = Set(routines.map { "routine-toggle-\($0.id)" })
+        for id in trackedRoutineSwitchIDs where !activeIDs.contains(id) {
+            controlSprings.remove(id: id)
+            trackedRoutineSwitchIDs.remove(id)
+        }
+    }
     public var newSessionSheet = NewSessionSheetState()
     public var pairHostSheet = PairHostSheetState()
     public var goalLauncherSheet = GoalLauncherSheetState()
@@ -4546,7 +4568,11 @@ public final class WorkspaceState: @unchecked Sendable {
     public var routinesScrollActivityTime: Double = -10
 
     // Canonical Routines Surface state (`Tasks · Routines`)
-    public var routines: [RoutineRecordModel] = []
+    public var routines: [RoutineRecordModel] = [] {
+        didSet {
+            pruneRoutineControlSprings()
+        }
+    }
     public var routineRecentRunsById: [String: [RoutineRunRecordModel]] = [:]
     public var routinesLoaded: Bool = false
     public var routinesLoading: Bool = false
@@ -4585,6 +4611,8 @@ public final class WorkspaceState: @unchecked Sendable {
         routinesMaxScrollY = 0
         routinesScrollSpring.snap(to: 0)
         routineComposer.reset()
+        pruneRoutineControlSprings()
+        controlSprings.remove(id: "routine-composer-skip-quota")
     }
 
     // MARK: - Canonical Inline @Mentions State (100% AppKit-Free)
@@ -6411,6 +6439,7 @@ public final class WorkspaceState: @unchecked Sendable {
         voiceModePeekSpring.isSettled &&
         compactDrawerSpring.isSettled &&
         skyOrbAnimator.isSettled &&
+        controlSprings.isSettled &&
         slotsSettled
     }
 
@@ -7129,6 +7158,18 @@ public final class WorkspaceState: @unchecked Sendable {
         if livePhase == "working" || livePhase == "starting" { return false }
         if visibleInlineMentions.contains(where: { $0.isRunning }) { return false }
         if companionSlots.contains(.swiftui) && (swiftuiBuildPhase == .compiling || macAppBuildPhase == .compiling) { return false }
+        if companionSlots.contains(.settings) {
+            switch updateStatus {
+            case .checking, .verifying, .installing:
+                let trimmedQuery = settingsSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+                if SettingsSurfaceView.filteredRows(category: selectedSettingsCategory, query: trimmedQuery)
+                    .contains(where: { $0.id == .softwareUpdate }) {
+                    return false
+                }
+            default:
+                break
+            }
+        }
         // Keep 120Hz active for the live coral audio-reactive ring during active recording
         // or while the monumental Voice Mode companion orb is breathing on stage;
         // `.standbyWake` runs off-GPU on the audio thread and intentionally allows 0Hz idle suspension.
@@ -7810,6 +7851,7 @@ public final class WorkspaceState: @unchecked Sendable {
         syncVoiceModePeekSpring()
         voiceModePeekSpring.step(dt: dt)
         compactDrawerSpring.step(dt: dt)
+        controlSprings.step(dt: Float(dt), reduceMotion: reduceMotionEnabled)
         if stageGlanceTarget != nil && elapsedTime >= stageGlanceExpiresAt {
             stageGlanceTarget = nil
             stageGlanceExpiresAt = 0
