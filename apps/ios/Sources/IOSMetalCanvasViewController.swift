@@ -780,7 +780,7 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         // Settle caret visibility BEFORE building scene geometry so a settling frame never pauses
         // to 0 Hz with a hidden caret stuck on screen.
         syncCaretBlinkTimer()
-        renderer.atlas.beginFrame()
+        renderer.beginFrame()
         renderer.timingRing.drainPendingMetrics(
             onInterval: { state.recordPresentedInterval($0) },
             onGpuTime: { state.recordGpuTime($0) }

@@ -223,7 +223,9 @@ public final class SuperspaceCompositorExtension {
 
     public let pipelines: MetalPipelineLibrary
     public let backdropPipelineCache = CompositorFormatPipelineCache()
+    public let backdropBlitPipelineCache = CompositorFormatPipelineCache()
     public let backdropFadePipelineCache = CompositorFormatPipelineCache()
+    public let contoursFadePipelineCache = CompositorFormatPipelineCache()
     public let preGlassPipelineCache = CompositorFormatPipelineCache()
     public let artifactTexturePipelineCache = CompositorFormatPipelineCache()
     public let customUIPipelineCache = CompositorFormatPipelineCache()
@@ -234,7 +236,7 @@ public final class SuperspaceCompositorExtension {
     public let kawaseUpPipelineCache = CompositorFormatPipelineCache()
     public let scratchTextureCache = CompositorFormatTextureCache()
 
-    // Dedicated Cloud Mist & Base-Orb Backdrop scratch caches (non-bucketed [0..1] UV space matching `MetalRenderer` Pass 0A/2.5).
+    // Dedicated 256px-bucketed Cloud Mist & 20 Hz Living Backdrop scratch caches (zero intra-bucket reallocs!).
     private let cloudQuarterTexCache = CompositorFormatTextureCache()
     private let cloudBlurTexCache = CompositorFormatTextureCache()
     private let cloudEighthTexCache = CompositorFormatTextureCache()
@@ -242,6 +244,22 @@ public final class SuperspaceCompositorExtension {
     private let cloud32ndTexCache = CompositorFormatTextureCache()
     private let cloudMaskACache = CompositorFormatTextureCache()
     private let cloudMaskBCache = CompositorFormatTextureCache()
+    private var extensionBucketPx: (Int, Int) = (0, 0)
+    private var extensionBucketFormat: MTLPixelFormat = .invalid
+    private var lastBackdropRenderTime: Float = -10.0
+    private var lastBackdropLightMode: Float = -1.0
+    private var lastBackdropPulse: Float = -1.0
+    private var lastBackdropConfig: BackdropConfig? = nil
+    private var lastBackdropViewportPx: (Int, Int) = (0, 0)
+    private var backdropCacheGeneration: UInt64 = 0
+    private var backdropCacheValid: Bool = false
+    private var backdropBlurCompletedValid: Bool = false
+    private var pendingBackdropCommit: (time: Float, light: Float, pulse: Float, config: BackdropConfig, vp: (Int, Int), generation: UInt64, didBase: Bool, didBlur: Bool)? = nil
+    private let backdropErrorLock = NSLock()
+    private var backdropInvalidatedByGPUError: Bool = false
+    /// When `true` (e.g. `encodeOffscreenDisplayP3(..., forceContoursRefresh: true)`), bypasses the 20 Hz
+    /// backdrop cache and forces a fresh `contoursFragment` render.
+    public var forceBackdropRefresh: Bool = false
     private var orbSpriteTexCaches: [CompositorFormatTextureCache] = []
     private let artifactSlotCompositeTexCache = CompositorFormatTextureCache()
     private var lastBaseRefractionQuarterTex: MTLTexture? = nil
@@ -259,6 +277,10 @@ public final class SuperspaceCompositorExtension {
 
     /// Telemetry counters for deterministic unit / GPU verification.
     public private(set) var backgroundPassCount: Int = 0
+    /// Number of times `contoursFragment` actually executed (20 Hz throttled / 1× for static `speed == 0`).
+    public private(set) var backdropShaderRenderCount: Int = 0
+    /// Number of times the 256px-bucketed extension backdrop/cloud scratch pool allocated/resized.
+    public private(set) var extensionBucketAllocationCount: Int = 0
     public private(set) var cloudMistPassCount: Int = 0
     public private(set) var preGlassPassCount: Int = 0
     public private(set) var postGlassPassCount: Int = 0
@@ -314,12 +336,69 @@ public final class SuperspaceCompositorExtension {
         frameParams.artifactSlotCompositeTexture = nil
     }
 
-    /// Finalizes encode-scoped SwiftUI preview completion tokens after `zkComp.encode` / `encodeOffscreen` returns.
-    /// When `wasSubmitted == true`, `MTLCommandBuffer.addCompletedHandler` retains each token until GPU completion.
+    private func bumpBackdropGeneration(clearBase: Bool, clearBlur: Bool) -> UInt64 {
+        backdropErrorLock.lock()
+        backdropCacheGeneration &+= 1
+        if clearBase { backdropCacheValid = false }
+        if clearBlur { backdropBlurCompletedValid = false }
+        let gen = backdropCacheGeneration
+        backdropErrorLock.unlock()
+        return gen
+    }
+
+    private func completeBackdropGPU(generation: UInt64, succeeded: Bool, baseValid: Bool, blurValid: Bool) {
+        backdropErrorLock.lock()
+        if !succeeded {
+            backdropInvalidatedByGPUError = true
+            backdropCacheValid = false
+            backdropBlurCompletedValid = false
+        } else if backdropCacheGeneration == generation {
+            if baseValid { backdropCacheValid = true }
+            if blurValid { backdropBlurCompletedValid = true }
+        }
+        backdropErrorLock.unlock()
+    }
+
+    private func readBackdropCompletionState() -> (baseValid: Bool, blurValid: Bool, gpuError: Bool) {
+        backdropErrorLock.lock()
+        let state = (backdropCacheValid, backdropBlurCompletedValid, backdropInvalidatedByGPUError)
+        backdropInvalidatedByGPUError = false
+        backdropErrorLock.unlock()
+        return state
+    }
+
+    /// Finalizes encode-scoped SwiftUI preview completion tokens and backdrop cache state after
+    /// `zkComp.encode` / `encodeOffscreen` returns.
+    /// When `wasSubmitted == true`, `MTLCommandBuffer.addCompletedHandler` retains each token until GPU completion,
+    /// and cached backdrop/blur validity activates strictly once the producing command buffer reaches `.completed`.
     /// When `wasSubmitted == false` (ZeroKit aborted encoding before commit), each token fires `completeNow()`
-    /// immediately so preview leases can NEVER leak on aborted command buffers.
+    /// immediately AND any pending backdrop cache update is rolled back so an aborted encode can never poison the cache.
     public func finishEncodeScopedSwiftUITokens(wasSubmitted: Bool) {
+        let cmdBuf = lastEncodedCommandBuffer
         lastEncodedCommandBuffer = nil
+        if wasSubmitted, let commit = pendingBackdropCommit {
+            if commit.didBase {
+                lastBackdropRenderTime = commit.time
+                lastBackdropLightMode = commit.light
+                lastBackdropPulse = commit.pulse
+                lastBackdropConfig = commit.config
+                lastBackdropViewportPx = commit.vp
+            }
+            if let cmdBuf, cmdBuf.status == .completed {
+                completeBackdropGPU(
+                    generation: commit.generation,
+                    succeeded: true,
+                    baseValid: commit.didBase,
+                    blurValid: commit.didBlur
+                )
+            }
+        } else if !wasSubmitted, let commit = pendingBackdropCommit {
+            _ = bumpBackdropGeneration(clearBase: commit.didBase, clearBlur: commit.didBlur)
+            if commit.didBase {
+                lastBackdropRenderTime = -10.0
+            }
+        }
+        pendingBackdropCommit = nil
         let tokens = pendingEncodeSwiftUITokens
         pendingEncodeSwiftUITokens.removeAll(keepingCapacity: true)
         if !wasSubmitted {
@@ -329,11 +408,11 @@ public final class SuperspaceCompositorExtension {
         }
     }
 
-    /// Releases ALL extension-owned GPU scratch textures (Cloud Mist pyramid, base-orb refraction cache,
-    /// Pass-0 artifact composite target, and overlay orb/smoke sprite pool) AND clears strong texture
-    /// references held in `frameParams` during idle memory reclaim.
-    public func enterIdleMemoryReclaim() {
-        scratchTextureCache.clear()
+    private func bucketDimension(_ px: Int) -> Int {
+        max(256, ((max(4, px) + 255) / 256) * 256)
+    }
+
+    private func invalidateBackdropCaches() {
         cloudQuarterTexCache.clear()
         cloudBlurTexCache.clear()
         cloudEighthTexCache.clear()
@@ -341,6 +420,35 @@ public final class SuperspaceCompositorExtension {
         cloud32ndTexCache.clear()
         cloudMaskACache.clear()
         cloudMaskBCache.clear()
+        extensionBucketPx = (0, 0)
+        extensionBucketFormat = .invalid
+        lastBackdropRenderTime = -10.0
+        lastBackdropLightMode = -1.0
+        lastBackdropPulse = -1.0
+        lastBackdropConfig = nil
+        lastBackdropViewportPx = (0, 0)
+        _ = bumpBackdropGeneration(clearBase: true, clearBlur: true)
+        _ = readBackdropCompletionState()
+        pendingBackdropCommit = nil
+        lastBaseRefractionQuarterTex = nil
+        lastBaseRefractionBlurTex = nil
+    }
+
+    /// Releases oversized 256px-bucketed backdrop/cloud scratch caches when the window shrinks >512px.
+    public func trimOversizedTargets(currentPxW: Int, currentPxH: Int) {
+        let bW = bucketDimension(currentPxW)
+        let bH = bucketDimension(currentPxH)
+        if extensionBucketPx.0 - bW > 512 || extensionBucketPx.1 - bH > 512 {
+            invalidateBackdropCaches()
+        }
+    }
+
+    /// Releases ALL extension-owned GPU scratch textures (Cloud Mist pyramid, 20 Hz cached backdrop,
+    /// Pass-0 artifact composite target, and overlay orb/smoke sprite pool) AND clears strong texture
+    /// references held in `frameParams` during idle memory reclaim.
+    public func enterIdleMemoryReclaim() {
+        scratchTextureCache.clear()
+        invalidateBackdropCaches()
         artifactSlotCompositeTexCache.clear()
         for cache in orbSpriteTexCaches {
             cache.clear()
@@ -350,8 +458,6 @@ public final class SuperspaceCompositorExtension {
         frameParams.overlayOrbSpriteJobs.removeAll(keepingCapacity: false)
         frameParams.artifactSlotCompositeTexture = nil
         lastEncodedCommandBuffer = nil
-        lastBaseRefractionQuarterTex = nil
-        lastBaseRefractionBlurTex = nil
         hasAllocatedScratchTextures = false
     }
 
@@ -410,7 +516,7 @@ public final class SuperspaceCompositorExtension {
 
     private var effectiveBackdropTime: Float {
         let speed = frameParams.backdrop.speed
-        guard speed.isFinite, speed > 0.001 else { return 0.0 }
+        guard speed.isFinite, speed > 0.0 else { return 0.0 }
         return frameParams.elapsedTime * 0.22 * speed
     }
 
@@ -443,65 +549,106 @@ public final class SuperspaceCompositorExtension {
             backgroundPassCount += 1
             draws = 1
         } else {
-            let isOpaque = alpha >= 0.999
-            rpd.colorAttachments[0].loadAction = isOpaque ? .dontCare : .clear
-
-            let pso: MTLRenderPipelineState
-            if isOpaque {
-                pso = backdropPipelineCache.pipeline(for: passCtx) { fmt in
-                    self.pipelines.pipeline(
-                        vertex: "fullscreenVertex",
-                        fragment: "contoursFragment",
-                        pixelFormat: fmt,
-                        blending: false
-                    )
-                }
-            } else {
-                pso = backdropFadePipelineCache.pipeline(for: passCtx) { fmt in
-                    self.pipelines.pipeline(
-                        vertex: "fullscreenVertex",
-                        fragment: "contoursFragment",
-                        pixelFormat: fmt,
-                        blending: true,
-                        constantAlphaBlend: true
-                    )
-                }
-            }
-
-            guard let enc = passCtx.commandBuffer.makeRenderCommandEncoder(descriptor: rpd) else {
-                return 0
-            }
-            enc.setViewport(MTLViewport(originX: 0, originY: 0, width: Double(pxW), height: Double(pxH), znear: 0, zfar: 1))
-            enc.setScissorRect(MTLScissorRect(x: 0, y: 0, width: pxW, height: pxH))
-            enc.setRenderPipelineState(pso)
-            if !isOpaque {
-                enc.setBlendColor(red: 0, green: 0, blue: 0, alpha: alpha)
-            }
-            var uniforms = ContoursUniformsGPU.make(
-                pxW: Float(pxW),
-                pxH: Float(pxH),
-                time: effectiveBackdropTime,
-                lightMode: frameParams.lightMode,
-                pulse: frameParams.activePulse,
-                backdrop: frameParams.backdrop
-            )
-            enc.setFragmentBytes(&uniforms, length: MemoryLayout<ContoursUniformsGPU>.stride, index: 0)
-            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-            enc.endEncoding()
-            backgroundPassCount += 1
-            draws = 1
-
-            let needsQuarterBackdropBlur = !frameParams.cloudRegions.isEmpty
+            // 256px-bucketed 20 Hz Living Atmospheric Backdrop cache (zero intra-bucket reallocs + 6x lower GPU
+            // fragment ALU on 120 Hz scrolling & static `speed == 0` backdrops, matching legacy Pass 0A).
+            let needsBlur = !frameParams.cloudRegions.isEmpty
                 || !frameParams.preGlassCustomUIInstances.isEmpty
                 || !frameParams.baseOrbSpriteJobs.isEmpty
-            if needsQuarterBackdropBlur {
-                if let (qTex, cBlur) = encodeQuarterBackdropBlur(passCtx, pxW: pxW, pxH: pxH) {
-                    lastBaseRefractionQuarterTex = qTex
-                    lastBaseRefractionBlurTex = cBlur
-                    if !frameParams.cloudRegions.isEmpty {
-                        draws += encodeCloudMistOverlay(passCtx, pxW: pxW, pxH: pxH, alpha: alpha, cBlur: cBlur)
+
+            if let (qTex, cBlur) = ensureCachedBackdropAndBlur(passCtx, pxW: pxW, pxH: pxH, needsBlur: needsBlur) {
+                lastBaseRefractionQuarterTex = qTex
+                lastBaseRefractionBlurTex = cBlur
+
+                let isOpaque = alpha >= 0.999
+                rpd.colorAttachments[0].loadAction = isOpaque ? .dontCare : .clear
+                // Keep opaque and blended blit pipelines strictly in separate caches so an opaque frame
+                // never disables alpha blending for subsequent summon/dismiss fades (and preserves
+                // premultiplied RGB = c.rgb * alpha on transparent OS Space targets).
+                let blitPSO: MTLRenderPipelineState
+                if isOpaque {
+                    blitPSO = backdropBlitPipelineCache.pipeline(for: passCtx) { fmt in
+                        self.pipelines.pipeline(
+                            vertex: "fullscreenVertex",
+                            fragment: "blitSceneFragment",
+                            pixelFormat: fmt,
+                            blending: false
+                        )
+                    }
+                } else {
+                    blitPSO = backdropFadePipelineCache.pipeline(for: passCtx) { fmt in
+                        self.pipelines.pipeline(
+                            vertex: "fullscreenVertex",
+                            fragment: "blitSceneFragment",
+                            pixelFormat: fmt,
+                            blending: true
+                        )
                     }
                 }
+                guard let enc = passCtx.commandBuffer.makeRenderCommandEncoder(descriptor: rpd) else {
+                    return 0
+                }
+                enc.setViewport(MTLViewport(originX: 0, originY: 0, width: Double(pxW), height: Double(pxH), znear: 0, zfar: 1))
+                enc.setScissorRect(MTLScissorRect(x: 0, y: 0, width: pxW, height: pxH))
+                var blitAlpha = alpha
+                enc.setRenderPipelineState(blitPSO)
+                enc.setFragmentTexture(qTex, index: 0)
+                enc.setFragmentBytes(&blitAlpha, length: MemoryLayout<Float>.stride, index: 0)
+                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+                enc.endEncoding()
+                backgroundPassCount += 1
+                draws = 1
+
+                if !frameParams.cloudRegions.isEmpty, let cBlur {
+                    draws += encodeCloudMistOverlay(passCtx, pxW: pxW, pxH: pxH, alpha: alpha, cBlur: cBlur)
+                }
+            } else {
+                // Fallback direct render if scratch cache allocation fails under extreme VRAM pressure.
+                let isOpaque = alpha >= 0.999
+                rpd.colorAttachments[0].loadAction = isOpaque ? .dontCare : .clear
+                let pso: MTLRenderPipelineState
+                if isOpaque {
+                    pso = backdropPipelineCache.pipeline(for: passCtx) { fmt in
+                        self.pipelines.pipeline(
+                            vertex: "fullscreenVertex",
+                            fragment: "contoursFragment",
+                            pixelFormat: fmt,
+                            blending: false
+                        )
+                    }
+                } else {
+                    pso = contoursFadePipelineCache.pipeline(for: passCtx) { fmt in
+                        self.pipelines.pipeline(
+                            vertex: "fullscreenVertex",
+                            fragment: "contoursFragment",
+                            pixelFormat: fmt,
+                            blending: true,
+                            constantAlphaBlend: true
+                        )
+                    }
+                }
+                guard let enc = passCtx.commandBuffer.makeRenderCommandEncoder(descriptor: rpd) else {
+                    return 0
+                }
+                enc.setViewport(MTLViewport(originX: 0, originY: 0, width: Double(pxW), height: Double(pxH), znear: 0, zfar: 1))
+                enc.setScissorRect(MTLScissorRect(x: 0, y: 0, width: pxW, height: pxH))
+                enc.setRenderPipelineState(pso)
+                if !isOpaque {
+                    enc.setBlendColor(red: 0, green: 0, blue: 0, alpha: alpha)
+                }
+                var uniforms = ContoursUniformsGPU.make(
+                    pxW: Float(pxW),
+                    pxH: Float(pxH),
+                    time: effectiveBackdropTime,
+                    lightMode: frameParams.lightMode,
+                    pulse: frameParams.activePulse,
+                    backdrop: frameParams.backdrop
+                )
+                enc.setFragmentBytes(&uniforms, length: MemoryLayout<ContoursUniformsGPU>.stride, index: 0)
+                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+                enc.endEncoding()
+                backgroundPassCount += 1
+                backdropShaderRenderCount += 1
+                draws = 1
             }
         }
 
@@ -526,83 +673,168 @@ public final class SuperspaceCompositorExtension {
         return draws
     }
 
-    private func encodeQuarterBackdropBlur(
+    private func resolveExtensionBucket(pxW: Int, pxH: Int, format: MTLPixelFormat) -> (bW: Int, bH: Int, reallocated: Bool) {
+        let reqW = bucketDimension(pxW)
+        let reqH = bucketDimension(pxH)
+        let canReuse = extensionBucketFormat == format
+            && extensionBucketPx.0 >= pxW
+            && extensionBucketPx.1 >= pxH
+            && (extensionBucketPx.0 - reqW) <= 512
+            && (extensionBucketPx.1 - reqH) <= 512
+        if canReuse {
+            return (extensionBucketPx.0, extensionBucketPx.1, false)
+        }
+        extensionBucketPx = (reqW, reqH)
+        extensionBucketFormat = format
+        extensionBucketAllocationCount += 1
+        lastBackdropRenderTime = -10.0
+        _ = bumpBackdropGeneration(clearBase: true, clearBlur: true)
+        return (reqW, reqH, true)
+    }
+
+    private func ensureCachedBackdropAndBlur(
         _ passCtx: CompositorPassContext,
         pxW: Int,
-        pxH: Int
-    ) -> (quarter: MTLTexture, blurred: MTLTexture)? {
+        pxH: Int,
+        needsBlur: Bool
+    ) -> (quarter: MTLTexture, blurred: MTLTexture?)? {
         let dev = passCtx.activeTargetTexture.device
         let fmt = passCtx.activePixelFormat
-        let qw = max(2, pxW / 4)
-        let qh = max(2, pxH / 4)
-        let ew = max(2, pxW / 8)
-        let eh = max(2, pxH / 8)
-        let sw = max(2, pxW / 16)
-        let sh = max(2, pxH / 16)
-        let tw = max(2, pxW / 32)
-        let th = max(2, pxH / 32)
+        let (bW, bH, reallocated) = resolveExtensionBucket(pxW: pxW, pxH: pxH, format: fmt)
+        let qw = max(2, bW / 4)
+        let qh = max(2, bH / 4)
+        let ew = max(2, bW / 8)
+        let eh = max(2, bH / 8)
+        let sw = max(2, bW / 16)
+        let sh = max(2, bH / 16)
+        let tw = max(2, bW / 32)
+        let th = max(2, bH / 32)
 
-        guard let qTex = cloudQuarterTexCache.scratchTexture(device: dev, width: qw, height: qh, pixelFormat: fmt, label: "SSCloudQuarter"),
-              let cBlur = cloudBlurTexCache.scratchTexture(device: dev, width: qw, height: qh, pixelFormat: fmt, label: "SSCloudBlur"),
-              let b8 = cloudEighthTexCache.scratchTexture(device: dev, width: ew, height: eh, pixelFormat: fmt, label: "SSCloudB8"),
-              let b16 = cloudSixteenthTexCache.scratchTexture(device: dev, width: sw, height: sh, pixelFormat: fmt, label: "SSCloudB16"),
-              let b32 = cloud32ndTexCache.scratchTexture(device: dev, width: tw, height: th, pixelFormat: fmt, label: "SSCloudB32") else {
+        guard let qTex = cloudQuarterTexCache.scratchTexture(device: dev, width: qw, height: qh, pixelFormat: fmt, label: "SSCloudQuarter") else {
             return nil
         }
         hasAllocatedScratchTextures = true
 
-        let opaqueBackdropPSO = backdropPipelineCache.pipeline(for: passCtx) { f in
-            self.pipelines.pipeline(vertex: "fullscreenVertex", fragment: "contoursFragment", pixelFormat: f, blending: false)
-        }
-        let qRP = MTLRenderPassDescriptor()
-        qRP.colorAttachments[0].texture = qTex
-        qRP.colorAttachments[0].loadAction = .dontCare
-        qRP.colorAttachments[0].storeAction = .store
-        guard let qEnc = passCtx.commandBuffer.makeRenderCommandEncoder(descriptor: qRP) else { return nil }
-        qEnc.setRenderPipelineState(opaqueBackdropPSO)
-        var qUniforms = ContoursUniformsGPU.make(
-            pxW: Float(pxW),
-            pxH: Float(pxH),
-            time: effectiveBackdropTime,
-            lightMode: frameParams.lightMode,
-            pulse: frameParams.activePulse,
-            backdrop: frameParams.backdrop
-        )
-        qEnc.setFragmentBytes(&qUniforms, length: MemoryLayout<ContoursUniformsGPU>.stride, index: 0)
-        qEnc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-        qEnc.endEncoding()
+        let completionState = readBackdropCompletionState()
+        let speed = frameParams.backdrop.speed
+        let isAnimated = speed.isFinite && speed > 0.0
+        let dt = frameParams.elapsedTime - lastBackdropRenderTime
+        let timeDue = isAnimated && (dt >= (1.0 / 20.0) || dt < 0)
+        let stateChanged = reallocated
+            || !completionState.baseValid
+            || completionState.gpuError
+            || forceBackdropRefresh
+            || lastBackdropConfig != frameParams.backdrop
+            || abs(frameParams.lightMode - lastBackdropLightMode) > 0.001
+            || abs(frameParams.activePulse - lastBackdropPulse) > 0.01
+            || lastBackdropViewportPx.0 != pxW
+            || lastBackdropViewportPx.1 != pxH
+        let needBackdropRender = stateChanged || timeDue
+        var renderedFreshBackdrop = false
+        var renderedFreshBlur = false
+        var commitGen: UInt64 = 0
+        let blurAlreadyReady = completionState.baseValid && completionState.blurValid && !needBackdropRender
 
-        let kDown = kawaseDownPipelineCache.pipeline(for: passCtx) { f in
-            self.pipelines.pipeline(vertex: "fullscreenVertex", fragment: "kawaseDownFragment", pixelFormat: f, blending: false)
-        }
-        let kUp = kawaseUpPipelineCache.pipeline(for: passCtx) { f in
-            self.pipelines.pipeline(vertex: "fullscreenVertex", fragment: "kawaseUpFragment", pixelFormat: f, blending: false)
-        }
-        func runKawase(_ pso: MTLRenderPipelineState, src: MTLTexture, dst: MTLTexture, offset: Float) -> Bool {
-            let krp = MTLRenderPassDescriptor()
-            krp.colorAttachments[0].texture = dst
-            krp.colorAttachments[0].loadAction = .dontCare
-            krp.colorAttachments[0].storeAction = .store
-            guard let enc = passCtx.commandBuffer.makeRenderCommandEncoder(descriptor: krp) else { return false }
-            var u = HookBlurUniformsGPU(
-                texelSize: SIMD2<Float>(1.0 / Float(max(1, src.width)), 1.0 / Float(max(1, src.height))),
-                offset: offset
+        if needBackdropRender {
+            commitGen = bumpBackdropGeneration(clearBase: true, clearBlur: true)
+            let opaqueBackdropPSO = backdropPipelineCache.pipeline(for: passCtx) { f in
+                self.pipelines.pipeline(vertex: "fullscreenVertex", fragment: "contoursFragment", pixelFormat: f, blending: false)
+            }
+            let qRP = MTLRenderPassDescriptor()
+            qRP.colorAttachments[0].texture = qTex
+            qRP.colorAttachments[0].loadAction = .dontCare
+            qRP.colorAttachments[0].storeAction = .store
+            guard let qEnc = passCtx.commandBuffer.makeRenderCommandEncoder(descriptor: qRP) else { return nil }
+            qEnc.setRenderPipelineState(opaqueBackdropPSO)
+            var qUniforms = ContoursUniformsGPU.make(
+                pxW: Float(pxW),
+                pxH: Float(pxH),
+                time: effectiveBackdropTime,
+                lightMode: frameParams.lightMode,
+                pulse: frameParams.activePulse,
+                backdrop: frameParams.backdrop
             )
-            enc.setRenderPipelineState(pso)
-            enc.setFragmentTexture(src, index: 0)
-            enc.setFragmentBytes(&u, length: MemoryLayout<HookBlurUniformsGPU>.stride, index: 0)
-            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-            enc.endEncoding()
-            return true
+            qEnc.setFragmentBytes(&qUniforms, length: MemoryLayout<ContoursUniformsGPU>.stride, index: 0)
+            qEnc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            qEnc.endEncoding()
+            backdropShaderRenderCount += 1
+            renderedFreshBackdrop = true
         }
-        guard runKawase(kDown, src: qTex, dst: b8, offset: 2.4),
-              runKawase(kDown, src: b8, dst: b16, offset: 2.8),
-              runKawase(kDown, src: b16, dst: b32, offset: 3.2),
-              runKawase(kUp, src: b32, dst: b16, offset: 2.8),
-              runKawase(kUp, src: b16, dst: b8, offset: 2.4),
-              runKawase(kUp, src: b8, dst: cBlur, offset: 2.2) else {
-            return nil
+
+        func recordPendingCompletion(didBase: Bool, didBlur: Bool, gen: UInt64) {
+            guard didBase || didBlur else { return }
+            passCtx.commandBuffer.addCompletedHandler { [weak self] cb in
+                self?.completeBackdropGPU(
+                    generation: gen,
+                    succeeded: cb.status == .completed,
+                    baseValid: didBase,
+                    blurValid: didBlur
+                )
+            }
+            pendingBackdropCommit = (
+                time: didBase ? frameParams.elapsedTime : lastBackdropRenderTime,
+                light: didBase ? frameParams.lightMode : lastBackdropLightMode,
+                pulse: didBase ? frameParams.activePulse : lastBackdropPulse,
+                config: didBase ? frameParams.backdrop : (lastBackdropConfig ?? frameParams.backdrop),
+                vp: didBase ? (pxW, pxH) : lastBackdropViewportPx,
+                generation: gen,
+                didBase: didBase,
+                didBlur: didBlur
+            )
         }
+
+        if !needsBlur {
+            recordPendingCompletion(didBase: renderedFreshBackdrop, didBlur: false, gen: commitGen)
+            return (qTex, blurAlreadyReady ? cloudBlurTexCache.scratchTexture(device: dev, width: qw, height: qh, pixelFormat: fmt, label: "SSCloudBlur") : nil)
+        }
+
+        guard let cBlur = cloudBlurTexCache.scratchTexture(device: dev, width: qw, height: qh, pixelFormat: fmt, label: "SSCloudBlur"),
+              let b8 = cloudEighthTexCache.scratchTexture(device: dev, width: ew, height: eh, pixelFormat: fmt, label: "SSCloudB8"),
+              let b16 = cloudSixteenthTexCache.scratchTexture(device: dev, width: sw, height: sh, pixelFormat: fmt, label: "SSCloudB16"),
+              let b32 = cloud32ndTexCache.scratchTexture(device: dev, width: tw, height: th, pixelFormat: fmt, label: "SSCloudB32") else {
+            recordPendingCompletion(didBase: renderedFreshBackdrop, didBlur: false, gen: commitGen)
+            return (qTex, nil)
+        }
+
+        if !blurAlreadyReady {
+            if !renderedFreshBackdrop {
+                commitGen = bumpBackdropGeneration(clearBase: false, clearBlur: true)
+            }
+            let kDown = kawaseDownPipelineCache.pipeline(for: passCtx) { f in
+                self.pipelines.pipeline(vertex: "fullscreenVertex", fragment: "kawaseDownFragment", pixelFormat: f, blending: false)
+            }
+            let kUp = kawaseUpPipelineCache.pipeline(for: passCtx) { f in
+                self.pipelines.pipeline(vertex: "fullscreenVertex", fragment: "kawaseUpFragment", pixelFormat: f, blending: false)
+            }
+            func runKawase(_ pso: MTLRenderPipelineState, src: MTLTexture, dst: MTLTexture, offset: Float) -> Bool {
+                let krp = MTLRenderPassDescriptor()
+                krp.colorAttachments[0].texture = dst
+                krp.colorAttachments[0].loadAction = .dontCare
+                krp.colorAttachments[0].storeAction = .store
+                guard let enc = passCtx.commandBuffer.makeRenderCommandEncoder(descriptor: krp) else { return false }
+                var u = HookBlurUniformsGPU(
+                    texelSize: SIMD2<Float>(1.0 / Float(max(1, src.width)), 1.0 / Float(max(1, src.height))),
+                    offset: offset
+                )
+                enc.setRenderPipelineState(pso)
+                enc.setFragmentTexture(src, index: 0)
+                enc.setFragmentBytes(&u, length: MemoryLayout<HookBlurUniformsGPU>.stride, index: 0)
+                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+                enc.endEncoding()
+                return true
+            }
+            guard runKawase(kDown, src: qTex, dst: b8, offset: 2.4),
+                  runKawase(kDown, src: b8, dst: b16, offset: 2.8),
+                  runKawase(kDown, src: b16, dst: b32, offset: 3.2),
+                  runKawase(kUp, src: b32, dst: b16, offset: 2.8),
+                  runKawase(kUp, src: b16, dst: b8, offset: 2.4),
+                  runKawase(kUp, src: b8, dst: cBlur, offset: 2.2) else {
+                recordPendingCompletion(didBase: renderedFreshBackdrop, didBlur: false, gen: commitGen)
+                return (qTex, nil)
+            }
+            renderedFreshBlur = true
+        }
+        recordPendingCompletion(didBase: renderedFreshBackdrop, didBlur: renderedFreshBlur, gen: commitGen)
         return (qTex, cBlur)
     }
 
@@ -614,8 +846,8 @@ public final class SuperspaceCompositorExtension {
         cBlur: MTLTexture
     ) -> Int {
         let dev = passCtx.activeTargetTexture.device
-        let mw = max(1, pxW / 8)
-        let mh = max(1, pxH / 8)
+        let mw = max(2, extensionBucketPx.0 / 8)
+        let mh = max(2, extensionBucketPx.1 / 8)
 
         guard let maskA = cloudMaskACache.scratchTexture(device: dev, width: mw, height: mh, pixelFormat: .r8Unorm, label: "SSCloudMaskA"),
               let maskB = cloudMaskBCache.scratchTexture(device: dev, width: mw, height: mh, pixelFormat: .r8Unorm, label: "SSCloudMaskB") else {

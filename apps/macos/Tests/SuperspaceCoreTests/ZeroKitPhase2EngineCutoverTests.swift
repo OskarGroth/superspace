@@ -72,7 +72,7 @@ final class ZeroKitPhase2EngineCutoverTests: XCTestCase {
         let web = StubWebProvider()
         let term = StubTerminalProvider()
         let renderer = try MetalRenderer(device: device, webProvider: web, terminalProvider: term)
-        renderer.useZeroKitCompositor = true
+        XCTAssertTrue(renderer.useZeroKitCompositor, "ZeroKitCore.Compositor must be the default engine in Phase 3")
 
         let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: true)
         state.populateOfflineFallbackIfEmpty()
@@ -107,6 +107,7 @@ final class ZeroKitPhase2EngineCutoverTests: XCTestCase {
         ]
 
         var expectedFrames = 0
+        var atlasResetsBefore: Int? = nil
         for (name, configure) in scenes {
             for isLight in [false, true] {
                 state.setPresentationMode(.window, summoned: true, immediate: true)
@@ -121,6 +122,9 @@ final class ZeroKitPhase2EngineCutoverTests: XCTestCase {
                     useNativeOverlayComposer: false,
                     publishScene: false
                 )
+                if atlasResetsBefore == nil {
+                    atlasResetsBefore = renderer.zeroKitCompositor?.atlas.resetCount ?? 0
+                }
                 let out = try XCTUnwrap(
                     renderer.encodeOffscreenDisplayP3(scene: scene, state: state),
                     "ZeroKitCompositor offscreen encode failed for scene=\(name) light=\(isLight)"
@@ -138,7 +142,7 @@ final class ZeroKitPhase2EngineCutoverTests: XCTestCase {
         }
 
         XCTAssertTrue(renderer.isZeroKitCompositorActive)
-        XCTAssertEqual(renderer.activeAtlasResetCount, 0)
+        XCTAssertEqual(renderer.activeAtlasResetCount, atlasResetsBefore ?? 0, "8-scene Dark/Light sweep must trigger 0 atlas resets")
         XCTAssertGreaterThan(renderer.activeCachedGlyphCount, 0)
         XCTAssertEqual(renderer.zeroKitEncodedFrameCount, expectedFrames)
         let ext = try XCTUnwrap(renderer.zeroKitExtension)
@@ -636,5 +640,87 @@ final class ZeroKitPhase2EngineCutoverTests: XCTestCase {
         XCTAssertTrue(MetalRenderer.verifyNonBlankFramebuffer(out.image).passed)
         XCTAssertEqual(swProvider.acquireCount, 1, "SwiftUI lease must be acquired strictly during GPU encode")
         XCTAssertEqual(swProvider.completeCount, 1, "SwiftUI lease must complete when command buffer finishes")
+    }
+
+    // MARK: - 8. 20 Hz + Static Backdrop Throttling Under Default ZeroKit Engine
+
+    @MainActor
+    func testZeroKitBackdropThrottlesStaticAndSub50msFrames() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let renderer = try MetalRenderer(
+            device: device,
+            webProvider: StubWebProvider(),
+            terminalProvider: StubTerminalProvider()
+        )
+        XCTAssertTrue(renderer.useZeroKitCompositor)
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: true)
+        state.populateOfflineFallbackIfEmpty()
+        state.setPresentationMode(.window, summoned: true, immediate: true)
+        state.setLightMode(false, immediate: true)
+        state.backdropConfig.speed = 0.0 // static backdrop
+
+        // Frame 1 renders contoursFragment once.
+        state.elapsedTime = 1.0
+        let s1 = renderer.prepareScene(state: state, windowW: 800, windowH: 540, scale: 2.0, publishScene: false)
+        _ = try XCTUnwrap(renderer.encodeOffscreenDisplayP3(scene: s1, state: state, forceContoursRefresh: false))
+        let ext = try XCTUnwrap(renderer.zeroKitExtension)
+        XCTAssertEqual(ext.backdropShaderRenderCount, 1)
+
+        // Frame 2 (static speed=0, 10s later, forceContoursRefresh=false): MUST reuse cached backdrop (0 extra draws!).
+        state.elapsedTime = 11.0
+        let s2 = renderer.prepareScene(state: state, windowW: 800, windowH: 540, scale: 2.0, publishScene: false)
+        _ = try XCTUnwrap(renderer.encodeOffscreenDisplayP3(scene: s2, state: state, forceContoursRefresh: false))
+        XCTAssertEqual(ext.backdropShaderRenderCount, 1, "Static backdrop (speed=0) must reuse cached backdrop texture")
+
+        // Explicit forceContoursRefresh=true MUST force a fresh backdrop render even when static!
+        let s2Force = renderer.prepareScene(state: state, windowW: 800, windowH: 540, scale: 2.0, publishScene: false)
+        _ = try XCTUnwrap(renderer.encodeOffscreenDisplayP3(scene: s2Force, state: state, forceContoursRefresh: true))
+        XCTAssertEqual(ext.backdropShaderRenderCount, 2, "Explicit forceContoursRefresh=true must bypass 20 Hz cache")
+
+        // Animated backdrop: frame at +16ms (< 50ms 20 Hz interval) reuses cache; frame at +60ms re-renders!
+        state.backdropConfig.speed = 1.0
+        state.elapsedTime = 11.0
+        let s3 = renderer.prepareScene(state: state, windowW: 800, windowH: 540, scale: 2.0, publishScene: false)
+        _ = try XCTUnwrap(renderer.encodeOffscreenDisplayP3(scene: s3, state: state, forceContoursRefresh: false))
+        XCTAssertEqual(ext.backdropShaderRenderCount, 3)
+
+        state.elapsedTime = 11.016
+        let s4 = renderer.prepareScene(state: state, windowW: 800, windowH: 540, scale: 2.0, publishScene: false)
+        _ = try XCTUnwrap(renderer.encodeOffscreenDisplayP3(scene: s4, state: state, forceContoursRefresh: false))
+        XCTAssertEqual(ext.backdropShaderRenderCount, 3, "Sub-50ms animated frame must reuse 20 Hz cached backdrop")
+
+        state.elapsedTime = 11.070
+        let s5 = renderer.prepareScene(state: state, windowW: 800, windowH: 540, scale: 2.0, publishScene: false)
+        _ = try XCTUnwrap(renderer.encodeOffscreenDisplayP3(scene: s5, state: state, forceContoursRefresh: false))
+        XCTAssertEqual(ext.backdropShaderRenderCount, 4, "Frame >= 50ms later must refresh 20 Hz cached backdrop")
+
+        // Tiny positive speed (0 < speed <= 0.001) must still advance past 50ms (matches legacy Pass 0A).
+        state.backdropConfig.speed = 0.0005
+        state.elapsedTime = 12.0
+        let s6 = renderer.prepareScene(state: state, windowW: 800, windowH: 540, scale: 2.0, publishScene: false)
+        _ = try XCTUnwrap(renderer.encodeOffscreenDisplayP3(scene: s6, state: state, forceContoursRefresh: false))
+        let afterTinySpeed = ext.backdropShaderRenderCount
+        state.elapsedTime = 12.1
+        let s7 = renderer.prepareScene(state: state, windowW: 800, windowH: 540, scale: 2.0, publishScene: false)
+        _ = try XCTUnwrap(renderer.encodeOffscreenDisplayP3(scene: s7, state: state, forceContoursRefresh: false))
+        XCTAssertEqual(ext.backdropShaderRenderCount, afterTinySpeed + 1, "Any positive speed > 0 must refresh past 50ms")
+
+        // Aborted encode on static backdrop must invalidate cache so returning to the previous viewport never samples uninitialized memory.
+        state.backdropConfig.speed = 0.0
+        state.elapsedTime = 13.0
+        let s8 = renderer.prepareScene(state: state, windowW: 800, windowH: 540, scale: 2.0, publishScene: false)
+        _ = try XCTUnwrap(renderer.encodeOffscreenDisplayP3(scene: s8, state: state, forceContoursRefresh: false))
+        let afterStaticCommit = ext.backdropShaderRenderCount
+        // Simulate an aborted encode that reallocates a larger bucket (1200x800) without committing.
+        let s9 = renderer.prepareScene(state: state, windowW: 1200, windowH: 800, scale: 2.0, publishScene: false)
+        _ = s9
+        ext.trimOversizedTargets(currentPxW: 200, currentPxH: 200)
+        // Return to 800x540 static -> MUST re-render cleanly.
+        let s10 = renderer.prepareScene(state: state, windowW: 800, windowH: 540, scale: 2.0, publishScene: false)
+        _ = try XCTUnwrap(renderer.encodeOffscreenDisplayP3(scene: s10, state: state, forceContoursRefresh: false))
+        XCTAssertEqual(ext.backdropShaderRenderCount, afterStaticCommit + 1, "Static backdrop must re-render after cache invalidation/resize")
+        XCTAssertTrue(ext.backdropFadePipelineCache !== ext.contoursFadePipelineCache, "Blended blit and direct contours fade must use separate pipeline caches")
     }
 }

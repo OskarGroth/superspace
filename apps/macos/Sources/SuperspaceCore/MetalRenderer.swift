@@ -71,7 +71,15 @@ public final class MetalRenderer {
     /// Enables Backdrop-style rendering through `ZeroKitCore.Compositor` + `SuperspaceCompositorExtension`
     /// (`hooks.background`, `hooks.preGlass`, `hooks.postGlass`) + `ZeroKitUI` controls.
     /// Opt-in via property, `SUPERSPACE_ZEROKIT_COMPOSITOR=1`, or `--agent-inspect --zerokit-compositor`.
-    public var useZeroKitCompositor: Bool = (ProcessInfo.processInfo.environment["SUPERSPACE_ZEROKIT_COMPOSITOR"] == "1")
+    /// Routes frame encoding through `ZeroKitCore.Compositor` + `SuperspaceCompositorExtension` by default.
+    /// Opt-out escape hatches during soak: `SUPERSPACE_LEGACY_COMPOSITOR=1`, `SUPERSPACE_ZEROKIT_COMPOSITOR=0`,
+    /// or `--legacy-compositor` in CLI inspection.
+    public var useZeroKitCompositor: Bool = {
+        let env = ProcessInfo.processInfo.environment
+        if env["SUPERSPACE_LEGACY_COMPOSITOR"] == "1" { return false }
+        if env["SUPERSPACE_ZEROKIT_COMPOSITOR"] == "0" { return false }
+        return true
+    }()
     /// Number of Mode 0 fast-path solid draw calls encoded in the most recent frame (diagnostic/test telemetry).
     public private(set) var lastSolidFastPathDrawCount: Int = 0
     /// Exposed for convergence verification & diagnostics when `useZeroKitCompositor` is active.
@@ -173,30 +181,38 @@ public final class MetalRenderer {
     }
     /// Number of `ZeroKitCore.Compositor` frames encoded (diagnostic/test telemetry).
     public private(set) var zeroKitEncodedFrameCount: Int = 0
+    private var lastEncodeUsedZeroKit: Bool = false
     /// True strictly when `useZeroKitCompositor` is enabled AND `ZeroKitCore.Compositor` initialized cleanly.
     public var isZeroKitCompositorActive: Bool {
         useZeroKitCompositor && zeroKitCompositor != nil
     }
-    /// Active glyph atlas reset count for the currently executing compositor engine.
+    /// Active glyph atlas reset count for the most recently executed compositor engine.
     public var activeAtlasResetCount: Int {
-        if isZeroKitCompositorActive, let zkAtlas = zeroKitCompositor?.atlas {
+        if isZeroKitCompositorActive && lastEncodeUsedZeroKit, let zkAtlas = zeroKitCompositor?.atlas {
             return zkAtlas.resetCount
         }
         return Int(atlas.resetCount)
     }
-    /// Active cached glyph count for the currently executing compositor engine.
+    /// Active cached glyph count for the most recently executed compositor engine.
     public var activeCachedGlyphCount: Int {
-        if isZeroKitCompositorActive, let zkAtlas = zeroKitCompositor?.atlas {
+        if isZeroKitCompositorActive && lastEncodeUsedZeroKit, let zkAtlas = zeroKitCompositor?.atlas {
             return zkAtlas.cachedGlyphCount
         }
         return atlas.cachedGlyphCount
     }
-    /// Active GPU staging ring buffer byte footprint for the currently executing compositor engine.
+    /// Active GPU staging ring buffer byte footprint for the most recently executed compositor engine.
     public var activeRingBufferBytes: Int {
-        if isZeroKitCompositorActive, let zkComp = zeroKitCompositor {
+        if isZeroKitCompositorActive && lastEncodeUsedZeroKit, let zkComp = zeroKitCompositor {
             return zkComp.lastMetrics.ringBufferBytes
         }
         return totalRingBufferBytes
+    }
+    /// Active offscreen target allocation count for the currently executing compositor engine.
+    public var activeTargetAllocationCount: Int {
+        if isZeroKitCompositorActive && lastEncodeUsedZeroKit, let zkComp = zeroKitCompositor {
+            return zkComp.targetAllocationCount
+        }
+        return targetAllocationCount
     }
     public private(set) var targetAllocationCount: Int = 0
     public var precompiledMetallibLoaded: Bool { pipelines.precompiledMetallibLoaded }
@@ -257,17 +273,29 @@ public final class MetalRenderer {
 
     /// Current 256px-bucketed backing texture dimensions (`(0, 0)` before first frame).
     public var currentBucketSizePx: (width: Int, height: Int) {
-        (bucketSizePx.0, bucketSizePx.1)
+        if isZeroKitCompositorActive && lastEncodeUsedZeroKit, let zkComp = zeroKitCompositor {
+            return zkComp.offscreenTargetCapacityPx
+        }
+        return (bucketSizePx.0, bucketSizePx.1)
     }
 
     /// Backing pixel dimensions of the current 256px-bucketed Liquid Glass `sceneTex`, if allocated.
     public var sceneTextureSizePx: (width: Int, height: Int)? {
-        sceneTex.map { ($0.width, $0.height) }
+        if isZeroKitCompositorActive && lastEncodeUsedZeroKit, let zkComp = zeroKitCompositor {
+            let cap = zkComp.offscreenTargetCapacityPx
+            return (cap.width > 0 && cap.height > 0) ? cap : nil
+        }
+        return sceneTex.map { ($0.width, $0.height) }
     }
 
     /// Backing pixel dimensions of the current 0.25x 6-mip `.rgba16Float` Liquid Glass pyramid base (`glassMipTex`), if allocated.
     public var blurQuarterTextureSizePx: (width: Int, height: Int)? {
-        glassMipTex.map { ($0.width, $0.height) }
+        if isZeroKitCompositorActive && lastEncodeUsedZeroKit, let zkComp = zeroKitCompositor {
+            let cap = zkComp.offscreenTargetCapacityPx
+            guard cap.width > 0 && cap.height > 0 else { return nil }
+            return (max(2, cap.width / 4), max(2, cap.height / 4))
+        }
+        return glassMipTex.map { ($0.width, $0.height) }
     }
 
     /// Detailed metadata for the 6-mip `.rgba16Float` Liquid Glass blur pyramid (`glassMipTex`), if allocated.
@@ -351,6 +379,13 @@ public final class MetalRenderer {
         max(256, ((max(4, px) + 255) / 256) * 256)
     }
 
+    /// Call once per frame on macOS & iOS before building geometry so both the legacy `CoreTextAtlas`
+    /// and `ZeroKitCore.Compositor.atlas` wake cleanly from idle `.volatile` state and retire stale pages.
+    public func beginFrame() {
+        atlas.beginFrame()
+        zeroKitCompositor?.atlas.beginFrame()
+    }
+
     /// Releases oversized 256px-bucketed offscreen targets after a window shrinks significantly (>512px)
     /// once live resizing settles, reclaiming unneeded VRAM without thrashing mid-drag.
     public func trimOversizedTargets(currentPxW: Int, currentPxH: Int) {
@@ -359,6 +394,8 @@ public final class MetalRenderer {
         if bucketSizePx.0 - bW > 512 || bucketSizePx.1 - bH > 512 {
             invalidateAllOffscreenTargets()
         }
+        zeroKitExtension?.trimOversizedTargets(currentPxW: currentPxW, currentPxH: currentPxH)
+        zeroKitCompositor?.trimOversizedTargets(currentPxW: currentPxW, currentPxH: currentPxH)
     }
 
     /// Reclaims idle GPU VRAM & allocator heap (~1.5s after 0 Hz display-link suspension, or on
@@ -857,6 +894,7 @@ public final class MetalRenderer {
         if let (comp, _, _) = activeZK {
             comp.atlas.beginFrame()
         }
+        let zkAtlasResetBefore = activeZK?.compositor.atlas.resetCount ?? 0
         func beginZKMirrorFrame() {
             guard let (_, zk, ext) = activeZK else {
                 ctx.zeroKitContext = nil
@@ -899,8 +937,8 @@ public final class MetalRenderer {
             selectionDragUpdatePt: selectionDragUpdatePt
         )
 
-        // If an emergency mid-frame atlas reset occurred, rebuild geometry ONCE on the fresh atlas
-        if atlas.resetCount != atlasResetBefore {
+        // If an emergency mid-frame atlas reset occurred on either atlas, rebuild geometry ONCE on the fresh atlas
+        if atlas.resetCount != atlasResetBefore || (activeZK?.compositor.atlas.resetCount ?? 0) != zkAtlasResetBefore {
             ctx.clearFrameLists()
             beginZKMirrorFrame()
             scene = SceneBuilder.build(
@@ -1220,12 +1258,15 @@ public final class MetalRenderer {
                 lastBlurPyramidPassCount = metrics.blurPyramidPasses
                 lastGlassPyramidValid = metrics.blurPyramidPasses > 0
                 lastGlassPyramidUsedFallback = false
+                cachedTexSize = (pxW, pxH)
+                lastEncodeUsedZeroKit = true
                 zeroKitEncodedFrameCount += 1
             }
             return metrics.wasSubmitted
         }
 
         // Release any pending ZeroKit scene & retained preview leases before falling back to legacy encode (e.g. PNG capture).
+        lastEncodeUsedZeroKit = false
         releasePendingZeroKitScene()
 
         guard inflightSemaphore.wait(timeout: .now() + .milliseconds(16)) == .success else {
@@ -1392,6 +1433,7 @@ public final class MetalRenderer {
         forceContoursRefresh: Bool = true
     ) -> MTLTexture? {
         // Never leave a mirrored ZeroKit scene & its preview retainedRefs hanging if legacy offscreen encode runs directly.
+        lastEncodeUsedZeroKit = false
         releasePendingZeroKitScene()
         let pxW = max(4, widthPx ?? scene.windowSizePx.width)
         let pxH = max(4, heightPx ?? scene.windowSizePx.height)
@@ -2596,8 +2638,12 @@ public final class MetalRenderer {
            let zkExt = zeroKitExtension,
            let zkScene = lastZeroKitScene {
             bindZeroKitEncodeProviders(ext: zkExt, appWindowProvider: appWindowProvider)
+            zkExt.forceBackdropRefresh = forceContoursRefresh
             var didSubmit = false
-            defer { clearZeroKitEncodeProviders(ext: zkExt, wasSubmitted: didSubmit) }
+            defer {
+                zkExt.forceBackdropRefresh = false
+                clearZeroKitEncodeProviders(ext: zkExt, wasSubmitted: didSubmit)
+            }
             do {
                 let (img, metrics) = try zkComp.encodeOffscreen(scene: zkScene)
                 didSubmit = true
@@ -2612,6 +2658,8 @@ public final class MetalRenderer {
                 lastBlurPyramidPassCount = metrics.blurPyramidPasses
                 lastGlassPyramidValid = metrics.blurPyramidPasses > 0
                 lastGlassPyramidUsedFallback = false
+                cachedTexSize = (img.width, img.height)
+                lastEncodeUsedZeroKit = true
                 zeroKitEncodedFrameCount += 1
                 if let outPath = captureToPNGPath {
                     guard Self.saveCGImageToPNG(img, path: outPath) else {
