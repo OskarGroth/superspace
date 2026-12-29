@@ -431,6 +431,16 @@ public final class RenderContext {
     public var axReadOnlyTextAreas: [AXReadOnlyTextAreaDescriptor]
     public var activeLayer: RenderLayer = .base
 
+    /// True whenever any primitive or text was emitted into `.nativeArtifact` during the current frame
+    /// (used by `MetalRenderer` to preserve Pass-0 composite painter order without touching legacy arrays).
+    public private(set) var hasNativeArtifactDraws: Bool = false
+
+    /// Marks `.nativeArtifact` dirty for higher-level `UIPrimitives` controls drawing directly into `zeroKitContext`.
+    public func markNativeArtifactDrawIfActive() {
+        if activeLayer == .nativeArtifact {
+            hasNativeArtifactDraws = true
+        }
+    }
     /// Optional live `ZeroKitCore.RenderContext` bridge populated during `MetalRenderer.prepareScene`.
     /// Allows every Superspace view to draw directly through `ZeroKitCore.Compositor` and opt into
     /// `ZeroKitUI` primitives (`MacOSControls.draw*`, `addTexture`, etc.).
@@ -526,11 +536,6 @@ public final class RenderContext {
         self.secondaryTextFields = []
         self.axStaticTexts = []
         self.axReadOnlyTextAreas = []
-        for i in 0..<layerUI.count {
-            layerUI[i].reserveCapacity(256)
-            layerText[i].reserveCapacity(4096)
-            imageQuads[i].reserveCapacity(8)
-        }
         glassRectsPx.reserveCapacity(16)
         hitRegions.reserveCapacity(64)
         secondaryTextFields.reserveCapacity(8)
@@ -583,6 +588,7 @@ public final class RenderContext {
         zeroKitOverlayTopCustomUI.removeAll(keepingCapacity: true)
         zeroKitBaseOrbJobs.removeAll(keepingCapacity: true)
         zeroKitOverlayOrbJobs.removeAll(keepingCapacity: true)
+        hasNativeArtifactDraws = false
         builtAtlasGeneration = atlas.resetCount
     }
 
@@ -666,6 +672,23 @@ public final class RenderContext {
         opacity: Float = 1.0,
         clipPx: SIMD4<Float> = .zero
     ) {
+        if activeLayer == .nativeArtifact { hasNativeArtifactDraws = true }
+        if let zk = zeroKitContext {
+            if opacity > 0.002, w > 0.25, h > 0.25 {
+                zk.addRect(
+                    CGRect(x: CGFloat(x), y: CGFloat(y), width: CGFloat(w), height: CGFloat(h)),
+                    radiusPt: radius,
+                    fill: fill,
+                    border: border,
+                    borderWidthPt: borderWidth,
+                    opacity: opacity,
+                    continuous: radius > 0.5,
+                    clipPt: zeroKitClipPt(fromPx: clipPx),
+                    layer: activeZeroKitLayer
+                )
+            }
+            return
+        }
         layerUI[activeLayer.rawValue].append(UIInstanceGPU(
             rect: SIMD4<Float>(x * scale, y * scale, w * scale, h * scale),
             clipRect: clipPx,
@@ -674,19 +697,6 @@ public final class RenderContext {
             params0: SIMD4<Float>(radius * scale, borderWidth * scale, 0, opacity),
             params1: .zero
         ))
-        if let zk = zeroKitContext, opacity > 0.002, w > 0.25, h > 0.25 {
-            zk.addRect(
-                CGRect(x: CGFloat(x), y: CGFloat(y), width: CGFloat(w), height: CGFloat(h)),
-                radiusPt: radius,
-                fill: fill,
-                border: border,
-                borderWidthPt: borderWidth,
-                opacity: opacity,
-                continuous: radius > 0.5,
-                clipPt: zeroKitClipPt(fromPx: clipPx),
-                layer: activeZeroKitLayer
-            )
-        }
     }
 
     public func addSkyGlassRect(
@@ -708,6 +718,23 @@ public final class RenderContext {
                 height: CGFloat(h * scale)
             ))
         }
+        if activeLayer == .nativeArtifact { hasNativeArtifactDraws = true }
+        if let zk = zeroKitContext {
+            if opacity > 0.005, w > 0.5, h > 0.5 {
+                zk.addLiquidGlass(
+                    CGRect(x: CGFloat(x), y: CGFloat(y), width: CGFloat(w), height: CGFloat(h)),
+                    radiusPt: radius,
+                    tint: fill,
+                    border: border,
+                    borderWidthPt: borderWidth,
+                    strength: glassStrength,
+                    opacity: opacity,
+                    lightModeOverride: lm,
+                    layer: activeZeroKitLayer
+                )
+            }
+            return
+        }
         layerUI[activeLayer.rawValue].append(UIInstanceGPU(
             rect: SIMD4<Float>(x * scale, y * scale, w * scale, h * scale),
             clipRect: .zero,
@@ -716,19 +743,6 @@ public final class RenderContext {
             params0: SIMD4<Float>(radius * scale, borderWidth * scale, 1, opacity),
             params1: SIMD4<Float>(lm, glassStrength, max(1.0, scale), 0)
         ))
-        if let zk = zeroKitContext, opacity > 0.005, w > 0.5, h > 0.5 {
-            zk.addLiquidGlass(
-                CGRect(x: CGFloat(x), y: CGFloat(y), width: CGFloat(w), height: CGFloat(h)),
-                radiusPt: radius,
-                tint: fill,
-                border: border,
-                borderWidthPt: borderWidth,
-                strength: glassStrength,
-                opacity: opacity,
-                lightModeOverride: lm,
-                layer: activeZeroKitLayer
-            )
-        }
     }
 
     /// Emits a Mode 4 Borderless Feathered Optical Smoke Blur Halo (`feather` in points).
@@ -742,6 +756,7 @@ public final class RenderContext {
         smokeIntensity: Float = 0.92
     ) {
         guard opacity > 0.01 && w > 0.5 && h > 0.5 else { return }
+        if activeLayer == .nativeArtifact { hasNativeArtifactDraws = true }
         let pad = max(feather * 2.2, 36.0)
         glassRectsPx.append(CGRect(
             x: CGFloat((x - pad) * scale),
@@ -757,7 +772,6 @@ public final class RenderContext {
             params0: SIMD4<Float>(radius * scale, feather * scale, 4, opacity),
             params1: SIMD4<Float>(light, smokeIntensity, max(1.0, scale), 0)
         )
-        layerUI[activeLayer.rawValue].append(inst)
         if let zk = zeroKitContext {
             registerZeroKitCustomRefractionBand(
                 zk: zk,
@@ -811,7 +825,9 @@ public final class RenderContext {
             } else {
                 enqueueZeroKitCustomUI(inst, isBackdropHalo: true)
             }
+            return
         }
+        layerUI[activeLayer.rawValue].append(inst)
     }
 
     private func enqueueZeroKitCustomUI(_ inst: UIInstanceGPU, isBackdropHalo: Bool) {
@@ -854,13 +870,7 @@ public final class RenderContext {
         clipPx: SIMD4<Float> = .zero
     ) {
         guard opacity > 0.005, w > 0.5, h > 0.5 else { return }
-        imageQuads[activeLayer.rawValue].append(ImageQuadCommand(
-            texture: texture,
-            rectPx: SIMD4<Float>(x * scale, y * scale, w * scale, h * scale),
-            radiusPx: radius * scale,
-            opacity: opacity,
-            clipPx: clipPx
-        ))
+        if activeLayer == .nativeArtifact { hasNativeArtifactDraws = true }
         if let zk = zeroKitContext {
             zk.addTexture(
                 texture,
@@ -872,7 +882,15 @@ public final class RenderContext {
                 clipPt: zeroKitClipPt(fromPx: clipPx),
                 layer: activeZeroKitLayer
             )
+            return
         }
+        imageQuads[activeLayer.rawValue].append(ImageQuadCommand(
+            texture: texture,
+            rectPx: SIMD4<Float>(x * scale, y * scale, w * scale, h * scale),
+            radiusPx: radius * scale,
+            opacity: opacity,
+            clipPx: clipPx
+        ))
     }
 
     public func addShadowRect(
@@ -883,6 +901,27 @@ public final class RenderContext {
         offsetY: Float = 0,
         hollow: Bool = false
     ) {
+        if activeLayer == .nativeArtifact { hasNativeArtifactDraws = true }
+        if let zk = zeroKitContext {
+            if opacity > 0.002, w > 0.5, h > 0.5 {
+                // Hollow Liquid Glass shadows must live on `.glassChrome` or higher (never `.baseChrome`/`.cards`)
+                // so downward drop shadows never refract into the HDR glass rim (ZeroKit fe4a1dc invariant).
+                let targetLayer: ZeroKitCore.RenderLayer = (hollow && activeLayer.rawValue < RenderLayer.skyBack.rawValue)
+                    ? .glassChrome
+                    : activeZeroKitLayer
+                zk.addSoftShadow(
+                    CGRect(x: CGFloat(x), y: CGFloat(y), width: CGFloat(w), height: CGFloat(h)),
+                    radiusPt: radius,
+                    sigmaPt: max(2.0, spread * 0.5),
+                    offsetYPt: offsetY,
+                    color: SIMD4<Float>(0, 0, 0, opacity),
+                    opacity: 1.0,
+                    occluderOpaque: hollow,
+                    layer: targetLayer
+                )
+            }
+            return
+        }
         layerUI[activeLayer.rawValue].append(UIInstanceGPU(
             rect: SIMD4<Float>(x * scale, (y + offsetY) * scale, w * scale, h * scale),
             clipRect: .zero,
@@ -891,23 +930,6 @@ public final class RenderContext {
             params0: SIMD4<Float>(radius * scale, spread * scale, 3, opacity),
             params1: .zero
         ))
-        if let zk = zeroKitContext, opacity > 0.002, w > 0.5, h > 0.5 {
-            // Hollow Liquid Glass shadows must live on `.glassChrome` or higher (never `.baseChrome`/`.cards`)
-            // so downward drop shadows never refract into the HDR glass rim (ZeroKit fe4a1dc invariant).
-            let targetLayer: ZeroKitCore.RenderLayer = (hollow && activeLayer.rawValue < RenderLayer.skyBack.rawValue)
-                ? .glassChrome
-                : activeZeroKitLayer
-            zk.addSoftShadow(
-                CGRect(x: CGFloat(x), y: CGFloat(y), width: CGFloat(w), height: CGFloat(h)),
-                radiusPt: radius,
-                sigmaPt: max(2.0, spread * 0.5),
-                offsetYPt: offsetY,
-                color: SIMD4<Float>(0, 0, 0, opacity),
-                opacity: 1.0,
-                occluderOpaque: hollow,
-                layer: targetLayer
-            )
-        }
     }
 
     /// Emits a macOS 27.2 QuartzCore-calibrated hollow downward drop shadow (`offsetY = +6.5pt`, `sigma = 4.5pt`,
@@ -945,6 +967,7 @@ public final class RenderContext {
         clipPx: SIMD4<Float> = .zero
     ) {
         guard opacity > 0.005, size > 0.5 else { return }
+        if activeLayer == .nativeArtifact { hasNativeArtifactDraws = true }
         if size >= 26 {
             glassRectsPx.append(CGRect(
                 x: CGFloat(x * scale),
@@ -971,7 +994,6 @@ public final class RenderContext {
             params0: SIMD4<Float>((size * 0.5) * scale, max(0.0, min(1.0, params.morph)), 2, opacity),
             params1: SIMD4<Float>(light, max(0.0, min(1.0, params.audioLevel)), time, Float(params.projB.rawValue))
         )
-        layerUI[activeLayer.rawValue].append(inst)
         if let zk = zeroKitContext {
             if size >= 26 {
                 registerZeroKitCustomRefractionBand(
@@ -1024,7 +1046,9 @@ public final class RenderContext {
             } else {
                 enqueueZeroKitCustomUI(inst, isBackdropHalo: false)
             }
+            return
         }
+        layerUI[activeLayer.rawValue].append(inst)
     }
 
     /// Emits a Mode 2 Living Glass Orb from legacy 4-state `orbState` (`0=calm, 1=working, 2=waiting, 3=voiceRecording`).
@@ -1056,23 +1080,9 @@ public final class RenderContext {
         vibrancy: GlyphVibrancy = .none
     ) -> Float {
         guard !text.isEmpty, opacity > 0.005 else { return 0 }
-        let c = SIMD4<Float>(color.x, color.y, color.z, color.w * opacity)
-        let idx = activeLayer.rawValue
-        let advance = atlas.appendGlyphQuads(
-            text: text,
-            xPt: x,
-            yPt: y,
-            role: role,
-            sizePt: sizePt,
-            color: c,
-            clipPx: clipPx,
-            scale: scale,
-            vibrancy: vibrancy,
-            into: &layerText[idx],
-            pageRuns: &layerTextPageRuns[idx]
-        )
+        if activeLayer == .nativeArtifact { hasNativeArtifactDraws = true }
         if let zk = zeroKitContext {
-            _ = zk.drawText(
+            return zk.drawText(
                 text,
                 xPt: x,
                 yPt: y,
@@ -1085,7 +1095,21 @@ public final class RenderContext {
                 vibrancy: Self.zeroKitVibrancy(for: vibrancy)
             )
         }
-        return advance
+        let c = SIMD4<Float>(color.x, color.y, color.z, color.w * opacity)
+        let idx = activeLayer.rawValue
+        return atlas.appendGlyphQuads(
+            text: text,
+            xPt: x,
+            yPt: y,
+            role: role,
+            sizePt: sizePt,
+            color: c,
+            clipPx: clipPx,
+            scale: scale,
+            vibrancy: vibrancy,
+            into: &layerText[idx],
+            pageRuns: &layerTextPageRuns[idx]
+        )
     }
 
     /// Draws a cached SF Symbol centered at `(cx, cy)` with GPU `drawScale` (zero re-rasterization during animations).
@@ -1102,8 +1126,24 @@ public final class RenderContext {
         clipPx: SIMD4<Float> = .zero,
         vibrancy: GlyphVibrancy = .none
     ) -> Bool {
-        guard opacity > 0.005, drawScale > 0.01,
-              let sym = atlas.symbolEntry(name: name, pointSize: pointSize, role: role, scale: scale) else {
+        guard opacity > 0.005, drawScale > 0.01 else { return false }
+        if activeLayer == .nativeArtifact { hasNativeArtifactDraws = true }
+        if let zk = zeroKitContext {
+            return zk.drawSymbol(
+                name,
+                centerXPt: cx,
+                centerYPt: cy,
+                pointSize: pointSize,
+                drawScale: drawScale,
+                role: Self.zeroKitFontRole(for: role),
+                color: color,
+                opacity: opacity,
+                clipPt: zeroKitClipPt(fromPx: clipPx),
+                layer: activeZeroKitLayer,
+                vibrancy: Self.zeroKitVibrancy(for: vibrancy)
+            )
+        }
+        guard let sym = atlas.symbolEntry(name: name, pointSize: pointSize, role: role, scale: scale) else {
             return false
         }
         let idx = activeLayer.rawValue
@@ -1128,21 +1168,6 @@ public final class RenderContext {
             layerTextPageRuns[idx][lastIdx].vertexCount &+= 6
         } else {
             layerTextPageRuns[idx].append(TextPageRun(pageIndex: sym.pageIndex, vertexCount: 6, vibrancy: vibrancy))
-        }
-        if let zk = zeroKitContext {
-            _ = zk.drawSymbol(
-                name,
-                centerXPt: cx,
-                centerYPt: cy,
-                pointSize: pointSize,
-                drawScale: drawScale,
-                role: Self.zeroKitFontRole(for: role),
-                color: color,
-                opacity: opacity,
-                clipPt: zeroKitClipPt(fromPx: clipPx),
-                layer: activeZeroKitLayer,
-                vibrancy: Self.zeroKitVibrancy(for: vibrancy)
-            )
         }
         return true
     }

@@ -11,13 +11,10 @@ final class ZeroKitPhase14GlyphAtlasTests: XCTestCase {
         }
         let atlas = CoreTextAtlas(device: device)
 
-        // Page 0 must start as a compact 512x512 .r8Unorm monochrome texture (256 KB vs 16 MiB).
-        XCTAssertEqual(atlas.pageCount, 1)
-        XCTAssertEqual(atlas.pages[0].pixelFormat, .r8Unorm)
-        XCTAssertEqual(atlas.pages[0].width, 512)
-        XCTAssertEqual(atlas.pages[0].height, 512)
+        // CoreTextAtlas must allocate ZERO GPU pages at init (production routes glyph rasterization strictly to ZeroKit).
+        XCTAssertEqual(atlas.pageCount, 0)
 
-        // Pure monochrome text stays strictly on Page 0 (.r8Unorm) — zero .rgba8Unorm allocation!
+        // Pure monochrome text lazily allocates Page 0 as 512x512 .r8Unorm (256 KB vs 16 MiB) — zero .rgba8Unorm allocation!
         var monoVerts: [TextVertexGPU] = []
         var monoRuns: [TextPageRun] = []
         _ = atlas.appendGlyphQuads(
@@ -29,7 +26,10 @@ final class ZeroKitPhase14GlyphAtlasTests: XCTestCase {
             into: &monoVerts,
             pageRuns: &monoRuns
         )
-        XCTAssertEqual(atlas.pageCount, 1, "Monochrome text must NOT allocate an RGBA8 page")
+        XCTAssertEqual(atlas.pageCount, 1, "Monochrome text must lazily allocate exactly one .r8Unorm page")
+        XCTAssertEqual(atlas.pages[0].pixelFormat, .r8Unorm)
+        XCTAssertEqual(atlas.pages[0].width, 512)
+        XCTAssertEqual(atlas.pages[0].height, 512)
         XCTAssertEqual(monoRuns.count, 1)
         XCTAssertEqual(monoRuns[0].pageIndex, 0)
         XCTAssertEqual(monoRuns[0].vertexCount, monoVerts.count)
@@ -52,6 +52,23 @@ final class ZeroKitPhase14GlyphAtlasTests: XCTestCase {
         XCTAssertTrue(mixedRuns.contains(where: { $0.pageIndex == 0 }))
         XCTAssertTrue(mixedRuns.contains(where: { $0.pageIndex == 1 }))
         XCTAssertEqual(mixedRuns.reduce(0) { $0 + $1.vertexCount }, mixedVerts.count)
+
+        // Color-first allocation on a fresh atlas must still keep Page 0 `.r8Unorm` and place color emoji on Page 1.
+        let colorFirstAtlas = CoreTextAtlas(device: device)
+        var emojiVerts: [TextVertexGPU] = []
+        var emojiRuns: [TextPageRun] = []
+        _ = colorFirstAtlas.appendGlyphQuads(
+            text: "🚀",
+            xPt: 10, yPt: 10,
+            role: .regular, sizePt: 14,
+            color: SIMD4<Float>(1, 1, 1, 1),
+            clipPx: .zero, scale: 2.0,
+            into: &emojiVerts,
+            pageRuns: &emojiRuns
+        )
+        XCTAssertEqual(colorFirstAtlas.texture.pixelFormat, .r8Unorm, "Primary atlas texture must stay .r8Unorm even on color-first allocation")
+        XCTAssertEqual(colorFirstAtlas.pageCount, 2)
+        XCTAssertEqual(colorFirstAtlas.pages[1].pixelFormat, .rgba8Unorm)
     }
 
     func testRetiredPagesRetentionWindowAndBeginFrameReclaim() throws {
@@ -59,6 +76,8 @@ final class ZeroKitPhase14GlyphAtlasTests: XCTestCase {
             throw XCTSkip("Metal device unavailable")
         }
         let atlas = CoreTextAtlas(device: device)
+        // Materialize Page 0 so clearAtlas has an active page to retire into the 0.35s safety window.
+        _ = atlas.texture
         let t0: CFTimeInterval = 100.0
         atlas.clearAtlas(now: t0)
         XCTAssertEqual(atlas.retiredPageBatchCount, 1, "clearAtlas must retain old pages for 0.35s cross-canvas GPU safety")
