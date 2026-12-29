@@ -54,9 +54,11 @@ public enum CommandPaletteView {
         let boundsRect = CGRect(x: CGFloat(palX), y: CGFloat(palY), width: CGFloat(palW), height: CGFloat(palH))
 
         ctx.addShadowRect(
-            x: palX, y: palY + 16, w: palW, h: palH,
+            x: palX, y: palY, w: palW, h: palH,
             radius: 20, spread: 40,
-            opacity: mixFloat(0.42, 0.18, pal.light)
+            opacity: mixFloat(0.42, 0.18, pal.light),
+            offsetY: 16,
+            hollow: true
         )
         ctx.addSkyGlassRect(
             x: palX, y: palY, w: palW, h: palH, radius: 20,

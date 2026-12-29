@@ -1014,9 +1014,10 @@ public enum SceneBuilder {
             let pillY = max(46, workspaceTopOffset + nonNotchMenuPush + 12)
             let pillClip = SIMD4<Float>(pillX * scale, pillY * scale, pillW * scale, pillH * scale)
 
-            ctx.addShadowRect(
-                x: pillX, y: pillY + 6, w: pillW, h: pillH,
-                radius: 17, spread: 22, opacity: mixFloat(0.32, 0.14, light) * workspaceAlpha
+            ctx.addGlassPillShadow(
+                x: pillX, y: pillY, w: pillW, h: pillH,
+                radius: 17,
+                opacity: workspaceAlpha
             )
             ctx.addSkyGlassRect(
                 x: pillX, y: pillY, w: pillW, h: pillH,

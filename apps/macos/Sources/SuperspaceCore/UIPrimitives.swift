@@ -572,10 +572,12 @@ public enum UIPrimitives {
 
         // 3. Continuous ambient lift shadow + Apple Liquid Glass card (curved optical lensing + directional catchlight rim)
         ctx.addShadowRect(
-            x: sx, y: sy + 16, w: sheetW, h: sheetH,
+            x: sx, y: sy, w: sheetW, h: sheetH,
             radius: 20,
             spread: 42,
-            opacity: mixFloat(0.42, 0.18, pal.light)
+            opacity: mixFloat(0.42, 0.18, pal.light),
+            offsetY: 16,
+            hollow: true
         )
         ctx.addSkyGlassRect(
             x: sx, y: sy, w: sheetW, h: sheetH,

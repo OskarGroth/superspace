@@ -161,7 +161,13 @@ public enum ApprovalCardView {
         let cardClip = SIMD4<Float>(cardX * scale, cardY * scale, cardW * scale, bodyH * scale)
 
         // Apple Liquid Glass floating approval card (crystalline lensing + directional white rim)
-        ctx.addShadowRect(x: cardX, y: cardY + 12, w: cardW, h: bodyH, radius: 18, spread: 34, opacity: mixFloat(0.38, 0.16, pal.light))
+        ctx.addShadowRect(
+            x: cardX, y: cardY, w: cardW, h: bodyH,
+            radius: 18, spread: 34,
+            opacity: mixFloat(0.38, 0.16, pal.light),
+            offsetY: 12,
+            hollow: true
+        )
         ctx.addSkyGlassRect(
             x: cardX, y: cardY, w: cardW, h: bodyH, radius: 18,
             fill: pal.glassFill,

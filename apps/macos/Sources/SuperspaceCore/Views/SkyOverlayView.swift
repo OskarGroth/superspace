@@ -272,7 +272,13 @@ public enum SkyOverlayView {
             let backOpacity = cardsReveal * mixFloat(0.88, 1.0, fanT)
             let backClip = SIMD4<Float>(backX * scale, backY * scale, backW * scale, backH * scale)
 
-            ctx.addShadowRect(x: backX, y: backY + 7, w: backW, h: backH, radius: 18, spread: 24, opacity: backOpacity * mixFloat(0.26, 0.14, light))
+            ctx.addShadowRect(
+                x: backX, y: backY, w: backW, h: backH,
+                radius: 18, spread: 24,
+                opacity: backOpacity * mixFloat(0.26, 0.14, light),
+                offsetY: 7,
+                hollow: true
+            )
             ctx.addSkyGlassRect(
                 x: backX, y: backY, w: backW, h: backH, radius: 18,
                 fill: pal.glassFill, border: pal.glassBorder, borderWidth: 1.0,
@@ -1124,7 +1130,11 @@ public enum SkyOverlayView {
             let bx = chatX + chatW - barW - 18
             let by: Float = 52 + topInset
             computedFindBarRectPt = CGRect(x: CGFloat(bx), y: CGFloat(by), width: CGFloat(barW), height: CGFloat(barH))
-            ctx.addShadowRect(x: bx, y: by + 6, w: barW, h: barH, radius: 14, spread: 18, opacity: mixFloat(0.26, 0.14, light) * splitChatAlpha)
+            ctx.addGlassPillShadow(
+                x: bx, y: by, w: barW, h: barH,
+                radius: 14,
+                opacity: splitChatAlpha
+            )
             ctx.addSkyGlassRect(
                 x: bx, y: by, w: barW, h: barH, radius: 14,
                 fill: pal.glassFill, border: pal.glassBorder, borderWidth: 1.0,
@@ -1312,18 +1322,20 @@ public enum SkyOverlayView {
             let ambientShadowBoost = mixFloat(1.0, 1.35, ambientBlend)
             let wideShadowAlpha = min(0.38, (1.0 - skySmokeAlpha) * mixFloat(0.28, 0.15, light) * ambientShadowBoost)
             if wideShadowAlpha > 0.005 {
-                // Wide airy ambient lift shadow
+                // Wide airy ambient lift shadow (hollow so interior glass stays luminous)
                 ctx.addShadowRect(
-                    x: cx, y: cy + 8, w: cw, h: ch,
-                    radius: capsuleRadius, spread: mixFloat(24, 30, ambientBlend), opacity: wideShadowAlpha
+                    x: cx, y: cy, w: cw, h: ch,
+                    radius: capsuleRadius, spread: mixFloat(24, 30, ambientBlend), opacity: wideShadowAlpha,
+                    offsetY: 8, hollow: true
                 )
             }
-            let contactShadowAlpha = min(0.30, (1.0 - skySmokeAlpha * 0.72) * mixFloat(0.20, 0.11, light) * ambientShadowBoost)
-            if contactShadowAlpha > 0.005 {
-                // Tight soft contact shadow directly beneath the optical glass rim
-                ctx.addShadowRect(
-                    x: cx, y: cy + 2, w: cw, h: ch,
-                    radius: capsuleRadius, spread: 7, opacity: contactShadowAlpha
+            let contactShadowScale = min(1.0, (1.0 - skySmokeAlpha * 0.72) * ambientShadowBoost)
+            if contactShadowScale > 0.005 {
+                // QuartzCore-calibrated hollow downward glass pill shadow (ZeroKit fe4a1dc)
+                ctx.addGlassPillShadow(
+                    x: cx, y: cy, w: cw, h: ch,
+                    radius: capsuleRadius,
+                    opacity: contactShadowScale
                 )
             }
             let ambientGlassOpacity = mixFloat(1.0, mixFloat(0.92, 0.96, light), ambientBlend)
@@ -1466,10 +1478,10 @@ public enum SkyOverlayView {
                 let pillY = max(12, anchorTopY - (hasStagedChips ? 66.0 : 32.0))
                 let whisperAlpha = 0.96 * voiceHandoffAlpha
 
-                ctx.addShadowRect(
-                    x: pillX, y: pillY + 3, w: pillW, h: pillH,
-                    radius: 12, spread: 12,
-                    opacity: mixFloat(0.24, 0.12, light) * voiceHandoffAlpha
+                ctx.addGlassPillShadow(
+                    x: pillX, y: pillY, w: pillW, h: pillH,
+                    radius: 12,
+                    opacity: voiceHandoffAlpha
                 )
                 ctx.addSkyGlassRect(
                     x: pillX, y: pillY, w: pillW, h: pillH,
@@ -2193,8 +2205,9 @@ public enum SkyOverlayView {
             let popY: Float = (hasNotchBand ? max(32, state.safeArea.top) : (menuReveal > 0.05 ? 36 : 10)) + 8
 
             ctx.addShadowRect(
-                x: popX, y: popY + 6, w: popW, h: popH,
-                radius: 16, spread: 22, opacity: mixFloat(0.28, 0.14, light) * workspaceAlpha
+                x: popX, y: popY, w: popW, h: popH,
+                radius: 16, spread: 22, opacity: mixFloat(0.28, 0.14, light) * workspaceAlpha,
+                offsetY: 6.5, hollow: true
             )
             ctx.addSkyGlassRect(
                 x: popX, y: popY, w: popW, h: popH, radius: 16,
@@ -2431,8 +2444,9 @@ public enum SkyOverlayView {
 
         // 2. Apple Liquid Glass (`mode == 1`) popover shell with soft ambient lift shadow
         ctx.addShadowRect(
-            x: popX, y: popY + 7, w: popW, h: popH,
-            radius: 14, spread: 24, opacity: mixFloat(0.32, 0.14, light) * workspaceAlpha
+            x: popX, y: popY, w: popW, h: popH,
+            radius: 14, spread: 24, opacity: mixFloat(0.32, 0.14, light) * workspaceAlpha,
+            offsetY: 6.5, hollow: true
         )
         ctx.addSkyGlassRect(
             x: popX, y: popY, w: popW, h: popH,
@@ -2684,9 +2698,10 @@ public enum SkyOverlayView {
 
         // Elevated Apple Liquid Glass (`mode == 1`) popover shell with soft ambient lift shadow
         ctx.addShadowRect(
-            x: popX, y: popY + 7, w: popW, h: popH,
+            x: popX, y: popY, w: popW, h: popH,
             radius: 14, spread: 24,
-            opacity: mixFloat(0.34, 0.14, light) * workspaceAlpha
+            opacity: mixFloat(0.34, 0.14, light) * workspaceAlpha,
+            offsetY: 6.5, hollow: true
         )
         ctx.addSkyGlassRect(
             x: popX, y: popY, w: popW, h: popH,

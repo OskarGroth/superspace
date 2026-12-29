@@ -237,6 +237,7 @@ public final class SuperspaceCompositorExtension {
     public let scratchTextureCache = CompositorFormatTextureCache()
 
     // Dedicated 256px-bucketed Cloud Mist & 20 Hz Living Backdrop scratch caches (zero intra-bucket reallocs!).
+    private let cloudSharpTexCache = CompositorFormatTextureCache()
     private let cloudQuarterTexCache = CompositorFormatTextureCache()
     private let cloudBlurTexCache = CompositorFormatTextureCache()
     private let cloudEighthTexCache = CompositorFormatTextureCache()
@@ -251,6 +252,11 @@ public final class SuperspaceCompositorExtension {
     private var lastBackdropPulse: Float = -1.0
     private var lastBackdropConfig: BackdropConfig? = nil
     private var lastBackdropViewportPx: (Int, Int) = (0, 0)
+    private var lastBackdropWasSharp: Bool = false
+    /// Pixel dimensions of the most recently cached backdrop render target (half-res for `.fold`/`.horizon`, quarter-res otherwise).
+    public private(set) var lastBackdropTextureSizePx: (Int, Int) = (0, 0)
+    /// True when the half-res sharp `.fold`/`.horizon` backdrop texture cache currently holds an allocated texture.
+    public private(set) var hasAllocatedSharpBackdropTexture: Bool = false
     private var backdropCacheGeneration: UInt64 = 0
     private var backdropCacheValid: Bool = false
     private var backdropBlurCompletedValid: Bool = false
@@ -413,6 +419,8 @@ public final class SuperspaceCompositorExtension {
     }
 
     private func invalidateBackdropCaches() {
+        cloudSharpTexCache.clear()
+        hasAllocatedSharpBackdropTexture = false
         cloudQuarterTexCache.clear()
         cloudBlurTexCache.clear()
         cloudEighthTexCache.clear()
@@ -427,6 +435,8 @@ public final class SuperspaceCompositorExtension {
         lastBackdropPulse = -1.0
         lastBackdropConfig = nil
         lastBackdropViewportPx = (0, 0)
+        lastBackdropWasSharp = false
+        lastBackdropTextureSizePx = (0, 0)
         _ = bumpBackdropGeneration(clearBase: true, clearBlur: true)
         _ = readBackdropCompletionState()
         pendingBackdropCommit = nil
@@ -701,6 +711,13 @@ public final class SuperspaceCompositorExtension {
         let dev = passCtx.activeTargetTexture.device
         let fmt = passCtx.activePixelFormat
         let (bW, bH, reallocated) = resolveExtensionBucket(pxW: pxW, pxH: pxH, format: fmt)
+        let wantsSharp = (frameParams.backdrop.style == .fold || frameParams.backdrop.style == .horizon)
+        if !wantsSharp && hasAllocatedSharpBackdropTexture {
+            cloudSharpTexCache.clear()
+            hasAllocatedSharpBackdropTexture = false
+        }
+        let hw = max(2, bW / 2)
+        let hh = max(2, bH / 2)
         let qw = max(2, bW / 4)
         let qh = max(2, bH / 4)
         let ew = max(2, bW / 8)
@@ -713,6 +730,15 @@ public final class SuperspaceCompositorExtension {
         guard let qTex = cloudQuarterTexCache.scratchTexture(device: dev, width: qw, height: qh, pixelFormat: fmt, label: "SSCloudQuarter") else {
             return nil
         }
+        let sharpTex: MTLTexture? = wantsSharp
+            ? cloudSharpTexCache.scratchTexture(device: dev, width: hw, height: hh, pixelFormat: fmt, label: "SSCloudSharp")
+            : nil
+        if sharpTex != nil {
+            hasAllocatedSharpBackdropTexture = true
+        }
+        let renderTex: MTLTexture = sharpTex ?? qTex
+        let usingSharp = (sharpTex != nil)
+        lastBackdropTextureSizePx = (renderTex.width, renderTex.height)
         hasAllocatedScratchTextures = true
 
         let completionState = readBackdropCompletionState()
@@ -724,6 +750,7 @@ public final class SuperspaceCompositorExtension {
             || !completionState.baseValid
             || completionState.gpuError
             || forceBackdropRefresh
+            || lastBackdropWasSharp != usingSharp
             || lastBackdropConfig != frameParams.backdrop
             || abs(frameParams.lightMode - lastBackdropLightMode) > 0.001
             || abs(frameParams.activePulse - lastBackdropPulse) > 0.01
@@ -741,7 +768,7 @@ public final class SuperspaceCompositorExtension {
                 self.pipelines.pipeline(vertex: "fullscreenVertex", fragment: "contoursFragment", pixelFormat: f, blending: false)
             }
             let qRP = MTLRenderPassDescriptor()
-            qRP.colorAttachments[0].texture = qTex
+            qRP.colorAttachments[0].texture = renderTex
             qRP.colorAttachments[0].loadAction = .dontCare
             qRP.colorAttachments[0].storeAction = .store
             guard let qEnc = passCtx.commandBuffer.makeRenderCommandEncoder(descriptor: qRP) else { return nil }
@@ -757,6 +784,7 @@ public final class SuperspaceCompositorExtension {
             qEnc.setFragmentBytes(&qUniforms, length: MemoryLayout<ContoursUniformsGPU>.stride, index: 0)
             qEnc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
             qEnc.endEncoding()
+            lastBackdropWasSharp = usingSharp
             backdropShaderRenderCount += 1
             renderedFreshBackdrop = true
         }
@@ -785,7 +813,7 @@ public final class SuperspaceCompositorExtension {
 
         if !needsBlur {
             recordPendingCompletion(didBase: renderedFreshBackdrop, didBlur: false, gen: commitGen)
-            return (qTex, blurAlreadyReady ? cloudBlurTexCache.scratchTexture(device: dev, width: qw, height: qh, pixelFormat: fmt, label: "SSCloudBlur") : nil)
+            return (renderTex, blurAlreadyReady ? cloudBlurTexCache.scratchTexture(device: dev, width: qw, height: qh, pixelFormat: fmt, label: "SSCloudBlur") : nil)
         }
 
         guard let cBlur = cloudBlurTexCache.scratchTexture(device: dev, width: qw, height: qh, pixelFormat: fmt, label: "SSCloudBlur"),
@@ -793,7 +821,7 @@ public final class SuperspaceCompositorExtension {
               let b16 = cloudSixteenthTexCache.scratchTexture(device: dev, width: sw, height: sh, pixelFormat: fmt, label: "SSCloudB16"),
               let b32 = cloud32ndTexCache.scratchTexture(device: dev, width: tw, height: th, pixelFormat: fmt, label: "SSCloudB32") else {
             recordPendingCompletion(didBase: renderedFreshBackdrop, didBlur: false, gen: commitGen)
-            return (qTex, nil)
+            return (renderTex, nil)
         }
 
         if !blurAlreadyReady {
@@ -823,6 +851,13 @@ public final class SuperspaceCompositorExtension {
                 enc.endEncoding()
                 return true
             }
+            // When rendering half-res sharp `.fold`/`.horizon`, cleanly downsample into `qTex` before the 8th-res Kawase pyramid.
+            if renderTex !== qTex {
+                guard runKawase(kDown, src: renderTex, dst: qTex, offset: 1.0) else {
+                    recordPendingCompletion(didBase: renderedFreshBackdrop, didBlur: false, gen: commitGen)
+                    return (renderTex, nil)
+                }
+            }
             guard runKawase(kDown, src: qTex, dst: b8, offset: 2.4),
                   runKawase(kDown, src: b8, dst: b16, offset: 2.8),
                   runKawase(kDown, src: b16, dst: b32, offset: 3.2),
@@ -830,12 +865,12 @@ public final class SuperspaceCompositorExtension {
                   runKawase(kUp, src: b16, dst: b8, offset: 2.4),
                   runKawase(kUp, src: b8, dst: cBlur, offset: 2.2) else {
                 recordPendingCompletion(didBase: renderedFreshBackdrop, didBlur: false, gen: commitGen)
-                return (qTex, nil)
+                return (renderTex, nil)
             }
             renderedFreshBlur = true
         }
         recordPendingCompletion(didBase: renderedFreshBackdrop, didBlur: renderedFreshBlur, gen: commitGen)
-        return (qTex, cBlur)
+        return (renderTex, cBlur)
     }
 
     private func encodeCloudMistOverlay(
