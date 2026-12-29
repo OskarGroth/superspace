@@ -72,7 +72,7 @@ final class ZeroKitPhase2EngineCutoverTests: XCTestCase {
         let web = StubWebProvider()
         let term = StubTerminalProvider()
         let renderer = try MetalRenderer(device: device, webProvider: web, terminalProvider: term)
-        XCTAssertTrue(renderer.useZeroKitCompositor, "ZeroKitCore.Compositor must be the default engine in Phase 3")
+        XCTAssertTrue(renderer.isZeroKitCompositorActive, "ZeroKitCore.Compositor must be the sole active engine")
 
         let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: true)
         state.populateOfflineFallbackIfEmpty()
@@ -123,7 +123,7 @@ final class ZeroKitPhase2EngineCutoverTests: XCTestCase {
                     publishScene: false
                 )
                 if atlasResetsBefore == nil {
-                    atlasResetsBefore = renderer.zeroKitCompositor?.atlas.resetCount ?? 0
+                    atlasResetsBefore = renderer.zeroKitCompositor.atlas.resetCount
                 }
                 let out = try XCTUnwrap(
                     renderer.encodeOffscreenDisplayP3(scene: scene, state: state),
@@ -145,7 +145,7 @@ final class ZeroKitPhase2EngineCutoverTests: XCTestCase {
         XCTAssertEqual(renderer.activeAtlasResetCount, atlasResetsBefore ?? 0, "8-scene Dark/Light sweep must trigger 0 atlas resets")
         XCTAssertGreaterThan(renderer.activeCachedGlyphCount, 0)
         XCTAssertEqual(renderer.zeroKitEncodedFrameCount, expectedFrames)
-        let ext = try XCTUnwrap(renderer.zeroKitExtension)
+        let ext = renderer.zeroKitExtension
         XCTAssertGreaterThan(ext.backgroundPassCount, 0, "hooks.background must encode Living Backdrop")
         XCTAssertGreaterThan(ext.orbSpritePassCount, 0, "hooks.postGlass must bake exact-painter-order overlay Living Orb sprites")
 
@@ -165,10 +165,45 @@ final class ZeroKitPhase2EngineCutoverTests: XCTestCase {
         let recovered = try XCTUnwrap(renderer.encodeOffscreenDisplayP3(scene: recoveredScene, state: state))
         XCTAssertTrue(MetalRenderer.verifyNonBlankFramebuffer(recovered.image).passed)
 
-        // Verify fallback offscreen encode with explicit dimensions does not crash or leak pending ZeroKit scenes
-        let fallbackScene = renderer.prepareScene(state: state, windowW: 640, windowH: 480, scale: 2.0, publishScene: false)
+        // Verify explicit-size offscreen encode rebuilds full UI geometry (not backdrop-only synthesis)
+        // AND does not clobber live desktop `isCompactPhoneLayout` state when rebuilding at narrow width (320pt).
+        let fallbackScene = renderer.prepareScene(state: state, windowW: 1200, windowH: 800, scale: 2.0, publishScene: false)
+        XCTAssertFalse(state.isCompactPhoneLayout)
         let fallbackOut = try XCTUnwrap(renderer.encodeOffscreenDisplayP3(scene: fallbackScene, state: state, widthPx: 640, heightPx: 480))
+        XCTAssertEqual(fallbackOut.image.width, 640)
+        XCTAssertEqual(fallbackOut.image.height, 480)
+        XCTAssertFalse(state.isCompactPhoneLayout, "Explicit-size offscreen encode must not mutate live isCompactPhoneLayout")
         XCTAssertTrue(MetalRenderer.verifyNonBlankFramebuffer(fallbackOut.image).passed)
+        XCTAssertGreaterThan(renderer.zeroKitCompositor.lastMetrics.uiInstances, 10, "Explicit-size offscreen encode must preserve full UI draw lists")
+        XCTAssertGreaterThan(renderer.zeroKitCompositor.lastMetrics.glyphQuads, 20, "Explicit-size offscreen encode must preserve full glyph draw lists")
+
+        // Verify fractional scale rounding (1205x800 @ 1.3x) produces exact ZeroKit-aligned pixel dimensions and preserves UI geometry
+        let fracScene = renderer.prepareScene(state: state, windowW: 1205, windowH: 800, scale: 1.3, publishScene: false)
+        let fracOut = try XCTUnwrap(renderer.encodeOffscreenDisplayP3(scene: fracScene, state: state))
+        XCTAssertEqual(fracScene.windowSizePx.width, fracOut.image.width, "SceneBuilder and ZeroKit must agree on exact fractional-scale pixel width")
+        XCTAssertEqual(fracScene.windowSizePx.height, fracOut.image.height, "SceneBuilder and ZeroKit must agree on exact fractional-scale pixel height")
+        XCTAssertTrue(MetalRenderer.verifyNonBlankFramebuffer(fracOut.image).passed)
+        XCTAssertGreaterThan(renderer.zeroKitCompositor.lastMetrics.uiInstances, 10, "Fractional-scale encode must preserve prepared UI instances")
+        XCTAssertGreaterThan(renderer.zeroKitCompositor.lastMetrics.glyphQuads, 20, "Fractional-scale encode must preserve prepared glyphs")
+
+        // Verify monotonic sceneIDs distinguish distinct prepared scenes at identical dimensions
+        let sceneA = renderer.prepareScene(state: state, windowW: 800, windowH: 600, scale: 2.0, publishScene: false)
+        let sceneB = renderer.prepareScene(state: state, windowW: 800, windowH: 600, scale: 2.0, publishScene: false)
+        XCTAssertNotEqual(sceneA.sceneID, 0)
+        XCTAssertNotEqual(sceneA.sceneID, sceneB.sceneID)
+
+        // Verify mismatched injected MTLCommandQueue is rejected cleanly to guarantee single-queue FIFO serialization
+        if let foreignQueue = device.makeCommandQueue() {
+            XCTAssertThrowsError(
+                try MetalRenderer(
+                    device: device,
+                    commandQueue: foreignQueue,
+                    webProvider: StubWebProvider(),
+                    terminalProvider: StubTerminalProvider()
+                ),
+                "MetalRenderer must reject a foreign MTLCommandQueue that does not match ZeroKit's shared FIFO queue"
+            )
+        }
     }
 
     // MARK: - 2. Cloud Mist + Live Overlay Living Orb + External Texture RetainedRefs under ZeroKitCompositor
@@ -302,7 +337,6 @@ final class ZeroKitPhase2EngineCutoverTests: XCTestCase {
             webProvider: StubWebProvider(),
             terminalProvider: StubTerminalProvider()
         )
-        renderer.useZeroKitCompositor = true
 
         let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: true)
         state.populateOfflineFallbackIfEmpty()
@@ -333,7 +367,7 @@ final class ZeroKitPhase2EngineCutoverTests: XCTestCase {
         let pocket = try XCTUnwrap(scrolledScene.scrollEdgePocket, "Overflowing split chat must emit a production scrollEdgePocket")
         XCTAssertGreaterThan(pocket.topInsetPt, 12.0, "Split chat pocket must sit below the chat header bar (topInsetPt > 0)")
 
-        let ext = try XCTUnwrap(renderer.zeroKitExtension)
+        let ext = renderer.zeroKitExtension
         XCTAssertEqual(ext.frameParams.insetScrollEdgePocket, pocket, "MetalRenderer must route topInsetPt > 0 pocket through hooks.postGlass")
         let beforeCount = ext.insetScrollEdgePocketPassCount
         let scrolledOut = try XCTUnwrap(renderer.encodeOffscreenDisplayP3(scene: scrolledScene, state: state))
@@ -413,7 +447,6 @@ final class ZeroKitPhase2EngineCutoverTests: XCTestCase {
             webProvider: StubWebProvider(),
             terminalProvider: StubTerminalProvider()
         )
-        renderer.useZeroKitCompositor = true
         let initialPurgeCount = renderer.idlePurgeCount
 
         // Simulate an armed ZeroKit submission where Metal completes with an error / invalid GPU timestamp
@@ -480,7 +513,6 @@ final class ZeroKitPhase2EngineCutoverTests: XCTestCase {
             webProvider: web,
             terminalProvider: StubTerminalProvider()
         )
-        renderer.useZeroKitCompositor = true
 
         let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: true)
         state.populateOfflineFallbackIfEmpty()
@@ -571,7 +603,6 @@ final class ZeroKitPhase2EngineCutoverTests: XCTestCase {
             terminalProvider: StubTerminalProvider(),
             swiftuiProvider: swProvider
         )
-        renderer.useZeroKitCompositor = true
 
         // Install a deterministic symbol rasterizer on `renderer.atlas` BEFORE ZeroKit initializes and verify propagation.
         let symColorSpace = CGColorSpaceCreateDeviceRGB()
@@ -611,7 +642,7 @@ final class ZeroKitPhase2EngineCutoverTests: XCTestCase {
         XCTAssertEqual(swProvider.completeCount, 0, "Discarding a prepared scene must NEVER send premature frameAck")
 
         // 2. Verify ZeroKit shares the exact same FIFO commandQueue and received the platform symbolRasterizer.
-        let zkComp = try XCTUnwrap(renderer.zeroKitCompositor)
+        let zkComp = renderer.zeroKitCompositor
         XCTAssertTrue(renderer.commandQueue === zkComp.commandQueue, "MetalRenderer & ZeroKitCore.Compositor must share ONE FIFO commandQueue")
         XCTAssertNotNil(zkComp.atlas.symbolRasterizer, "Platform symbolRasterizer must propagate to ZeroKit's GlyphAtlas")
         // Exercise an uncached unique symbol name directly on ZeroKit's atlas to prove end-to-end rasterizer propagation.
@@ -654,7 +685,7 @@ final class ZeroKitPhase2EngineCutoverTests: XCTestCase {
             webProvider: StubWebProvider(),
             terminalProvider: StubTerminalProvider()
         )
-        XCTAssertTrue(renderer.useZeroKitCompositor)
+        XCTAssertTrue(renderer.isZeroKitCompositorActive)
         let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: true)
         state.populateOfflineFallbackIfEmpty()
         state.setPresentationMode(.window, summoned: true, immediate: true)
@@ -665,7 +696,7 @@ final class ZeroKitPhase2EngineCutoverTests: XCTestCase {
         state.elapsedTime = 1.0
         let s1 = renderer.prepareScene(state: state, windowW: 800, windowH: 540, scale: 2.0, publishScene: false)
         _ = try XCTUnwrap(renderer.encodeOffscreenDisplayP3(scene: s1, state: state, forceContoursRefresh: false))
-        let ext = try XCTUnwrap(renderer.zeroKitExtension)
+        let ext = renderer.zeroKitExtension
         XCTAssertEqual(ext.backdropShaderRenderCount, 1)
 
         // Frame 2 (static speed=0, 10s later, forceContoursRefresh=false): MUST reuse cached backdrop (0 extra draws!).

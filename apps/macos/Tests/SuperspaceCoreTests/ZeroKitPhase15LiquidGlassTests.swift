@@ -53,7 +53,6 @@ final class ZeroKitPhase15LiquidGlassTests: XCTestCase {
         XCTAssertNotNil(tex)
         XCTAssertTrue(renderer.precompiledMetallibLoaded, "Phase 1.5 shaders must load from embedded FNV-1a-verified .metallib")
         XCTAssertTrue(renderer.lastGlassPyramidValid, "6-mip .rgba16Float pyramid should complete cleanly when glass is present")
-        XCTAssertFalse(renderer.lastGlassPyramidUsedFallback)
 
         let mipInfo = try XCTUnwrap(renderer.glassMipTextureInfo)
         XCTAssertEqual(mipInfo.pixelFormat, .rgba16Float)
@@ -89,32 +88,6 @@ final class ZeroKitPhase15LiquidGlassTests: XCTestCase {
         let texAfterWake = renderer.renderToTexture(state: state, sizePt: CGSize(width: 1200, height: 800), backingScale: 2.0)
         XCTAssertNotNil(texAfterWake)
         XCTAssertTrue(renderer.lastGlassPyramidValid)
-    }
-
-    func testCommit417ce8eEncoderAndAllocationFailuresFallBackWithoutDroppingFrames() throws {
-        let renderer = try makeTestRenderer()
-        let state = makeTestState()
-        state.themeSpring.snap(to: 1.0) // Light Opal
-        renderer.commandPalette.open(state: state)
-
-        // Verify allocation failure (-2), Pass 1 (-1), mip 0 (0), mip 3 (3), and final mip 5 (5) all fall back safely.
-        for failStage in [-2, -1, 0, 3, 5] {
-            renderer.debugFailGlassEncoderAtStage = failStage
-            let outTex = try XCTUnwrap(renderer.renderToTexture(state: state, sizePt: CGSize(width: 1000, height: 700), backingScale: 2.0))
-            XCTAssertFalse(renderer.lastGlassPyramidValid, "Pyramid must be marked invalid when stage \(failStage) fails")
-            XCTAssertTrue(renderer.lastGlassPyramidUsedFallback, "Must explicitly fall back to fallbackGlassTex at stage \(failStage)")
-            let img = try XCTUnwrap(renderer.makeDisplayP3CGImage(from: outTex))
-            XCTAssertEqual(img.width, 2000)
-            XCTAssertEqual(img.height, 1400)
-            XCTAssertTrue(MetalRenderer.verifyNonBlankFramebuffer(img).passed)
-        }
-
-        // Clearing the hook restores normal valid 6-mip pyramid allocation & encoding immediately.
-        renderer.debugFailGlassEncoderAtStage = nil
-        let recovered = renderer.renderToTexture(state: state, sizePt: CGSize(width: 1000, height: 700), backingScale: 2.0)
-        XCTAssertNotNil(recovered)
-        XCTAssertTrue(renderer.lastGlassPyramidValid)
-        XCTAssertFalse(renderer.lastGlassPyramidUsedFallback)
     }
 
     func testHardwareGlyphVibrancyBlendOutputsEmojiSafetyFractionalOriginAndContrast() throws {
@@ -253,40 +226,8 @@ final class ZeroKitPhase15LiquidGlassTests: XCTestCase {
         var pxWith = [UInt8](repeating: 0, count: texWith.width * texWith.height * 4)
         texWith.getBytes(&pxWith, bytesPerRow: texWith.width * 4, from: MTLRegionMake2D(0, 0, texWith.width, texWith.height), mipmapLevel: 0)
 
-        let sceneWithoutPocket = RenderScene(
-            hitRegions: sceneWithPocket.hitRegions,
-            secondaryTextFields: sceneWithPocket.secondaryTextFields,
-            accessibilitySnapshot: sceneWithPocket.accessibilitySnapshot,
-            composerRectPt: sceneWithPocket.composerRectPt,
-            capsuleRectPt: sceneWithPocket.capsuleRectPt,
-            modalPromptRectPt: sceneWithPocket.modalPromptRectPt,
-            webSlotRectPt: sceneWithPocket.webSlotRectPt,
-            terminalSlotRectPt: sceneWithPocket.terminalSlotRectPt,
-            diffsSlotRectPt: sceneWithPocket.diffsSlotRectPt,
-            surfaceSlotRectPt: sceneWithPocket.surfaceSlotRectPt,
-            slotRectsPt: sceneWithPocket.slotRectsPt,
-            activeArtifactRectPt: sceneWithPocket.activeArtifactRectPt,
-            chatColumnRectPt: sceneWithPocket.chatColumnRectPt,
-            chatThreadViewportRectPt: sceneWithPocket.chatThreadViewportRectPt,
-            sidebarWidthPt: sceneWithPocket.sidebarWidthPt,
-            webSlotGeo: sceneWithPocket.webSlotGeo,
-            shaderSlotGeo: sceneWithPocket.shaderSlotGeo,
-            glassBandsPx: sceneWithPocket.glassBandsPx,
-            cloudRegions: sceneWithPocket.cloudRegions,
-            scrollEdgePocket: nil,
-            fullyCoveredByOpaqueSlot: sceneWithPocket.fullyCoveredByOpaqueSlot,
-            webSlotSizePt: sceneWithPocket.webSlotSizePt,
-            terminalGridSize: sceneWithPocket.terminalGridSize,
-            backdropConfig: sceneWithPocket.backdropConfig,
-            backdropAlpha: sceneWithPocket.backdropAlpha,
-            windowSizePx: sceneWithPocket.windowSizePx,
-            scale: sceneWithPocket.scale,
-            lightMode: sceneWithPocket.lightMode,
-            expansion: sceneWithPocket.expansion,
-            elapsedTime: sceneWithPocket.elapsedTime,
-            isWorking: sceneWithPocket.isWorking,
-            shaderSceneIndex: sceneWithPocket.shaderSceneIndex
-        )
+        let sceneWithoutPocket = renderer.prepareScene(state: state, windowW: 1200, windowH: 760, scale: 2.0)
+        renderer.zeroKitExtension.frameParams.insetScrollEdgePocket = nil
         let texWithout = try XCTUnwrap(renderer.encodeOffscreen(scene: sceneWithoutPocket, state: state))
         var pxWithout = [UInt8](repeating: 0, count: texWithout.width * texWithout.height * 4)
         texWithout.getBytes(&pxWithout, bytesPerRow: texWithout.width * 4, from: MTLRegionMake2D(0, 0, texWithout.width, texWithout.height), mipmapLevel: 0)

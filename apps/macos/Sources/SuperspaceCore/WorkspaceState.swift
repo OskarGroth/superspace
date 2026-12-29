@@ -3449,6 +3449,8 @@ public struct RenderScene {
     public let elapsedTime: Double
     public let isWorking: Bool
     public let shaderSceneIndex: Float
+    /// Monotonic identity assigned by `MetalRenderer.prepareScene` (`0` for manually constructed synthetic scenes).
+    public var sceneID: UInt64 = 0
 
     public init(
         hitRegions: [HitRegion],

@@ -129,21 +129,20 @@ final class ZeroKitV12AdoptionTests: XCTestCase {
         XCTAssertGreaterThan(downOut.map(\.x).max() ?? 0, 0.20)
     }
 
-    // MARK: - 2. Specialized Zero-Texture `uiSolidPipeline` Parity (ZeroKitPixelOracle)
+    // MARK: - 2. Single-Engine ZeroKit Compositor Dark & Light Determinism (ZeroKitPixelOracle)
 
-    func testUISolidPipelineFastPathMatchesUISurfaceFragmentBitForBit() throws {
+    func testZeroKitCompositorRendersDeterministicFramesAcrossDarkAndLightThemes() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("Metal device unavailable")
         }
         let renderer = try makeTestRenderer(device: device)
-        // Exercise legacy MetalRenderer's uiSolidPipeline fast-path parity directly (ZeroKit's own fast-solid path is tested upstream).
-        renderer.useZeroKitCompositor = false
         let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: true)
         state.populateOfflineFallbackIfEmpty()
+        state.backdropConfig.speed = 0.0
 
         for isLight in [false, true] {
             state.setLightMode(isLight, immediate: true)
-            let scene = renderer.prepareScene(
+            let s1 = renderer.prepareScene(
                 state: state,
                 windowW: 640,
                 windowH: 480,
@@ -151,17 +150,19 @@ final class ZeroKitV12AdoptionTests: XCTestCase {
                 useNativeOverlayComposer: false,
                 publishScene: false
             )
+            let first = try XCTUnwrap(renderer.encodeOffscreenDisplayP3(scene: s1, state: state))
+            let s2 = renderer.prepareScene(
+                state: state,
+                windowW: 640,
+                windowH: 480,
+                scale: 2.0,
+                useNativeOverlayComposer: false,
+                publishScene: false
+            )
+            let second = try XCTUnwrap(renderer.encodeOffscreenDisplayP3(scene: s2, state: state))
 
-            renderer.allowFastSolidUIPath = true
-            let fastResult = try XCTUnwrap(renderer.encodeOffscreenDisplayP3(scene: scene, state: state))
-            XCTAssertGreaterThan(renderer.lastSolidFastPathDrawCount, 0, "Mode 0 solid UI batches must dispatch to uiSolidPipeline")
-
-            renderer.allowFastSolidUIPath = false
-            let generalResult = try XCTUnwrap(renderer.encodeOffscreenDisplayP3(scene: scene, state: state))
-            XCTAssertEqual(renderer.lastSolidFastPathDrawCount, 0, "Disabling fast path must route all UI draws through uiSurfacePipeline")
-
-            let mae = try XCTUnwrap(PixelOracle.meanAbsoluteError(between: fastResult.image, and: generalResult.image))
-            XCTAssertEqual(mae, 0.0, "uiSolidPipeline must be bit-for-bit identical to uiSurfaceFragment (light=\(isLight))")
+            let mae = try XCTUnwrap(PixelOracle.meanAbsoluteError(between: first.image, and: second.image))
+            XCTAssertEqual(mae, 0.0, "ZeroKitCore.Compositor must produce deterministic identical frames (light=\(isLight))")
         }
     }
 
@@ -574,23 +575,5 @@ final class ZeroKitV12AdoptionTests: XCTestCase {
         _ = try XCTUnwrap(renderer.encodeOffscreenDisplayP3(scene: scene, state: state))
         XCTAssertEqual(renderer.lastBlurPyramidPassCount, 1, "ScrollEdgePocket must execute exactly one 6-mip blur pyramid pass")
         XCTAssertTrue(renderer.lastGlassPyramidValid)
-        XCTAssertFalse(renderer.lastGlassPyramidUsedFallback)
-
-        // When blur pyramid encoder creation fails at mip 0 on the legacy path, telemetry must report 0 completed pyramids and fallback active
-        renderer.useZeroKitCompositor = false
-        let legacyScene = renderer.prepareScene(
-            state: state,
-            windowW: 820,
-            windowH: 520,
-            scale: 2.0,
-            useNativeOverlayComposer: false,
-            publishScene: false
-        )
-        renderer.debugFailGlassEncoderAtStage = 0
-        defer { renderer.debugFailGlassEncoderAtStage = nil }
-        _ = try XCTUnwrap(renderer.encodeOffscreenDisplayP3(scene: legacyScene, state: state))
-        XCTAssertEqual(renderer.lastBlurPyramidPassCount, 0, "Failed blur pyramid must report 0 completed pyramid passes")
-        XCTAssertFalse(renderer.lastGlassPyramidValid)
-        XCTAssertTrue(renderer.lastGlassPyramidUsedFallback)
     }
 }

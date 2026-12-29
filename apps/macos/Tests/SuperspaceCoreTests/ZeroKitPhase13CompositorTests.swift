@@ -60,7 +60,7 @@ final class ZeroKitPhase13CompositorTests: XCTestCase {
         XCTAssertEqual(renderer.currentBucketSizePx.width, 2048)
         XCTAssertEqual(renderer.currentBucketSizePx.height, 1280)
         let allocsAfterFirst = renderer.activeTargetAllocationCount
-        let extAllocsAfterFirst = renderer.zeroKitExtension?.extensionBucketAllocationCount ?? 0
+        let extAllocsAfterFirst = renderer.zeroKitExtension.extensionBucketAllocationCount
         XCTAssertEqual(allocsAfterFirst, 1)
 
         // Intra-bucket live-resize drag (all inside 2048x1280): MUST cause ZERO offscreen reallocations!
@@ -76,7 +76,7 @@ final class ZeroKitPhase13CompositorTests: XCTestCase {
         }
         XCTAssertEqual(renderer.activeTargetAllocationCount, allocsAfterFirst, "Intra-bucket live resizes must trigger ZERO offscreen target allocations")
         XCTAssertEqual(
-            renderer.zeroKitExtension?.extensionBucketAllocationCount ?? 0,
+            renderer.zeroKitExtension.extensionBucketAllocationCount,
             extAllocsAfterFirst,
             "Intra-bucket live resizes must trigger ZERO extension backdrop/cloud scratch reallocations"
         )

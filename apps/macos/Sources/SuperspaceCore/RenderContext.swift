@@ -431,10 +431,9 @@ public final class RenderContext {
     public var axReadOnlyTextAreas: [AXReadOnlyTextAreaDescriptor]
     public var activeLayer: RenderLayer = .base
 
-    /// Optional live `ZeroKitCore.RenderContext` mirror populated during `MetalRenderer.prepareScene`
-    /// when `useZeroKitCompositor == true`. Allows every existing Superspace view to draw through
-    /// `ZeroKitCore.Compositor` without changing view signatures, while letting views opt directly
-    /// into `ZeroKitUI` primitives (`MacOSControls.draw*`, `addTexture`, etc.).
+    /// Optional live `ZeroKitCore.RenderContext` bridge populated during `MetalRenderer.prepareScene`.
+    /// Allows every Superspace view to draw directly through `ZeroKitCore.Compositor` and opt into
+    /// `ZeroKitUI` primitives (`MacOSControls.draw*`, `addTexture`, etc.).
     public weak var zeroKitContext: ZeroKitCore.RenderContext? = nil
     /// Custom Superspace Mode 2 Living Orb & Mode 4 Sky Smoke instances queued for `hooks.preGlass` (`.nativeArtifact` / `.base`).
     public var zeroKitPreGlassCustomUI: [UIInstanceGPU] = []
@@ -655,28 +654,6 @@ public final class RenderContext {
         cloudRegions.append(CloudRegionGPU(
             rect: SIMD4<Float>(x * scale, y * scale, w * scale, h * scale),
             params: SIMD4<Float>(min(radius, min(w, h) * 0.5) * scale, min(1.0, opacity), 0, 0)
-        ))
-    }
-
-    /// Emits a solid rectangle strictly into the legacy `layerUI` buffer without mirroring into `zeroKitContext`.
-    /// Used when a higher-level `UIPrimitives` control delegates directly to `ZeroKitUI.MacOSControls` on `zk`
-    /// while preserving legacy fallback / PNG capture parity without double-drawing on ZeroKit.
-    public func addLegacyOnlySolidRect(
-        x: Float, y: Float, w: Float, h: Float,
-        radius: Float,
-        fill: SIMD4<Float>,
-        border: SIMD4<Float> = .zero,
-        borderWidth: Float = 0,
-        opacity: Float = 1.0,
-        clipPx: SIMD4<Float> = .zero
-    ) {
-        layerUI[activeLayer.rawValue].append(UIInstanceGPU(
-            rect: SIMD4<Float>(x * scale, y * scale, w * scale, h * scale),
-            clipRect: clipPx,
-            fillColor: fill,
-            borderColor: border,
-            params0: SIMD4<Float>(radius * scale, borderWidth * scale, 0, opacity),
-            params1: .zero
         ))
     }
 

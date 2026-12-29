@@ -94,8 +94,8 @@ final class ZeroKitPhase3ControlsTests: XCTestCase {
                 zk.hitRegions.contains(where: { $0.id == "settings-switch-test" && $0.role == .toggle && $0.isSelected }),
                 "Native switch must register semantic toggle HitRegion inside ZeroKitCore.RenderContext"
             )
-            // Legacy fallback still populates layerUI for PNG/legacy parity
-            XCTAssertEqual(ctx.layerUI[RenderLayer.base.rawValue].count, 2, "Legacy fallback should emit track + knob into layerUI")
+            // Single-engine ZeroKit path must not emit duplicate legacy layerUI rects when drawing native controls
+            XCTAssertTrue(ctx.layerUI[RenderLayer.base.rawValue].isEmpty, "Native ZeroKitUI switch must not emit duplicate legacy layerUI rects")
 
             // 2. Native 8-spoke GPU SDF spinner + determinate progress bar
             UIPrimitives.drawActivitySpinner(
@@ -283,7 +283,7 @@ final class ZeroKitPhase3ControlsTests: XCTestCase {
         state.backdropConfig = BackdropConfig(style: .fold, environment: .obsidian, speed: 0.0, zoom: 1.55, ribbonIntensity: 1.0)
         let foldScene = renderer.prepareScene(state: state, windowW: 640, windowH: 400, scale: 2.0, publishScene: false)
         _ = try XCTUnwrap(renderer.encodeOffscreenDisplayP3(scene: foldScene, state: state))
-        let ext = try XCTUnwrap(renderer.zeroKitExtension)
+        let ext = renderer.zeroKitExtension
         XCTAssertTrue(ext.hasAllocatedSharpBackdropTexture, "`.fold` backdrop must allocate half-res sharp texture")
         let foldSize = ext.lastBackdropTextureSizePx
 
