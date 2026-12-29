@@ -5186,7 +5186,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         guard !isRenderingFrame else { return false }
         isRenderingFrame = true
         defer { isRenderingFrame = false }
-        renderer.atlas.beginFrame()
+        renderer.beginFrame()
         renderer.timingRing.drainPendingMetrics(
             onInterval: { state.recordPresentedInterval($0) },
             onGpuTime: { state.recordGpuTime($0) }

@@ -533,8 +533,8 @@ final class SuperspaceAppDelegate: NSObject, NSApplicationDelegate {
             "samples": frames.count,
             "presented_samples": presented.count,
             "cold_startup_ms": r2(coldStartupMs),
-            "atlas_reset_count": metalView?.renderer.atlas.resetCount ?? 0,
-            "cached_glyph_count": metalView?.renderer.atlas.cachedGlyphCount ?? 0,
+            "atlas_reset_count": metalView?.renderer.activeAtlasResetCount ?? 0,
+            "cached_glyph_count": metalView?.renderer.activeCachedGlyphCount ?? 0,
             "virtualized_chat_blocks": metalView?.renderer.chatVirtualizer.blocks.count ?? 0,
             "osr_asleep_phase1": osrAsleepDuringPhase1,
             "osr_frames_received": osrFramesReceived,
@@ -965,7 +965,7 @@ final class SuperspaceAppDelegate: NSObject, NSApplicationDelegate {
                     state.syncMenuBarSpring(immediate: true)
                     state.safeArea = .zero
                     state.setPresentationMode(.window, summoned: true, immediate: true)
-                    print("Captured \(capturedCount) Retina PNG visual proofs to \(captureDir) (osr_frames_received=\(v.osrBridge.frameCount), atlas_reset_count=\(v.renderer.atlas.resetCount), cached_glyphs=\(v.renderer.atlas.cachedGlyphCount))")
+                    print("Captured \(capturedCount) Retina PNG visual proofs to \(captureDir) (osr_frames_received=\(v.osrBridge.frameCount), atlas_reset_count=\(v.renderer.activeAtlasResetCount), cached_glyphs=\(v.renderer.activeCachedGlyphCount))")
                     DispatchQueue.main.async {
                         NSApp.terminate(nil)
                     }
@@ -1247,7 +1247,7 @@ final class SuperspaceAppDelegate: NSObject, NSApplicationDelegate {
 
             if demoFrame >= totalDemoFrames {
                 finished = true
-                print("Recorded \(demoFrame) real-time 60fps demo frames to \(framesDir) (window=\(Int(v.bounds.width))x\(Int(v.bounds.height)), scale=\(v.backingScaleOverride ?? v.window?.backingScaleFactor ?? 2.0), osr_frames_received=\(v.osrBridge.frameCount), atlas_reset_count=\(v.renderer.atlas.resetCount))")
+                print("Recorded \(demoFrame) real-time 60fps demo frames to \(framesDir) (window=\(Int(v.bounds.width))x\(Int(v.bounds.height)), scale=\(v.backingScaleOverride ?? v.window?.backingScaleFactor ?? 2.0), osr_frames_received=\(v.osrBridge.frameCount), atlas_reset_count=\(v.renderer.activeAtlasResetCount))")
                 DispatchQueue.main.async {
                     NSApp.terminate(nil)
                 }

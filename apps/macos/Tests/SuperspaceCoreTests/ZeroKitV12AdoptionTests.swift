@@ -136,6 +136,8 @@ final class ZeroKitV12AdoptionTests: XCTestCase {
             throw XCTSkip("Metal device unavailable")
         }
         let renderer = try makeTestRenderer(device: device)
+        // Exercise legacy MetalRenderer's uiSolidPipeline fast-path parity directly (ZeroKit's own fast-solid path is tested upstream).
+        renderer.useZeroKitCompositor = false
         let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: true)
         state.populateOfflineFallbackIfEmpty()
 
@@ -574,10 +576,19 @@ final class ZeroKitV12AdoptionTests: XCTestCase {
         XCTAssertTrue(renderer.lastGlassPyramidValid)
         XCTAssertFalse(renderer.lastGlassPyramidUsedFallback)
 
-        // When blur pyramid encoder creation fails at mip 0, telemetry must report 0 completed pyramids and fallback active
+        // When blur pyramid encoder creation fails at mip 0 on the legacy path, telemetry must report 0 completed pyramids and fallback active
+        renderer.useZeroKitCompositor = false
+        let legacyScene = renderer.prepareScene(
+            state: state,
+            windowW: 820,
+            windowH: 520,
+            scale: 2.0,
+            useNativeOverlayComposer: false,
+            publishScene: false
+        )
         renderer.debugFailGlassEncoderAtStage = 0
         defer { renderer.debugFailGlassEncoderAtStage = nil }
-        _ = try XCTUnwrap(renderer.encodeOffscreenDisplayP3(scene: scene, state: state))
+        _ = try XCTUnwrap(renderer.encodeOffscreenDisplayP3(scene: legacyScene, state: state))
         XCTAssertEqual(renderer.lastBlurPyramidPassCount, 0, "Failed blur pyramid must report 0 completed pyramid passes")
         XCTAssertFalse(renderer.lastGlassPyramidValid)
         XCTAssertTrue(renderer.lastGlassPyramidUsedFallback)

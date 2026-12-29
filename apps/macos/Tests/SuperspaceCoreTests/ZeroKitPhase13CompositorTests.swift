@@ -59,7 +59,8 @@ final class ZeroKitPhase13CompositorTests: XCTestCase {
         XCTAssertTrue(MetalRenderer.verifyNonBlankFramebuffer(img0.image).passed)
         XCTAssertEqual(renderer.currentBucketSizePx.width, 2048)
         XCTAssertEqual(renderer.currentBucketSizePx.height, 1280)
-        let allocsAfterFirst = renderer.targetAllocationCount
+        let allocsAfterFirst = renderer.activeTargetAllocationCount
+        let extAllocsAfterFirst = renderer.zeroKitExtension?.extensionBucketAllocationCount ?? 0
         XCTAssertEqual(allocsAfterFirst, 1)
 
         // Intra-bucket live-resize drag (all inside 2048x1280): MUST cause ZERO offscreen reallocations!
@@ -73,7 +74,12 @@ final class ZeroKitPhase13CompositorTests: XCTestCase {
             XCTAssertEqual(out.image.height, Int((h * 2.0).rounded()))
             XCTAssertTrue(MetalRenderer.verifyNonBlankFramebuffer(out.image).passed)
         }
-        XCTAssertEqual(renderer.targetAllocationCount, allocsAfterFirst, "Intra-bucket live resizes must trigger ZERO offscreen target allocations")
+        XCTAssertEqual(renderer.activeTargetAllocationCount, allocsAfterFirst, "Intra-bucket live resizes must trigger ZERO offscreen target allocations")
+        XCTAssertEqual(
+            renderer.zeroKitExtension?.extensionBucketAllocationCount ?? 0,
+            extAllocsAfterFirst,
+            "Intra-bucket live resizes must trigger ZERO extension backdrop/cloud scratch reallocations"
+        )
 
         // Shrink significantly (>512px) and call trimOversizedTargets -> releases oversized bucket
         renderer.trimOversizedTargets(currentPxW: 800, currentPxH: 500)
