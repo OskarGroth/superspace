@@ -188,9 +188,20 @@ enum AgentInspectCLI {
             let image: CGImage
             let prepareMs: Double
             let gpuMs: Double
+            let zeroKitAuditPassed: Bool
+            let zeroKitAuditViolations: [String]
+            let zeroKitDesignViolationCount: Int
+            let zeroKitHitRegionCount: Int
+            let zeroKitInteractiveRegionCount: Int
         }
 
-        func captureSnapshot(savePath: String? = nil) throws -> RenderSnapshot {
+        var snapshotCounter = 0
+        var failedZeroKitAudits: [[String: Any]] = []
+        var failedSuperspaceGeometrySnapshots: [[String: Any]] = []
+        var totalZeroKitViolationCount = 0
+        var totalZeroKitDesignViolationCount = 0
+
+        func captureSnapshot(savePath: String? = nil, label: String = "snapshot") throws -> RenderSnapshot {
             let t0 = CACurrentMediaTime()
             let built = view.renderer.prepareScene(
                 state: state,
@@ -202,6 +213,46 @@ enum AgentInspectCLI {
                 publishScene: true
             )
             let prepareMs = (CACurrentMediaTime() - t0) * 1000.0
+            let zkAudit = view.renderer.auditLastZeroKitScene()
+            let zkPassed = zkAudit?.allPassed ?? false
+            let zkViolations = zkAudit?.violations ?? ["Missing prepared ZeroKit scene"]
+            let zkDesignCount = zkAudit?.designViolations.count ?? 0
+            let zkHitCount = zkAudit?.hitRegionCount ?? 0
+            let zkInteractiveCount = zkAudit?.interactiveRegionCount ?? 0
+            let snapIdx = snapshotCounter
+            snapshotCounter += 1
+            totalZeroKitViolationCount += zkViolations.count
+            totalZeroKitDesignViolationCount += zkDesignCount
+            if !zkPassed {
+                failedZeroKitAudits.append([
+                    "snapshotIndex": snapIdx,
+                    "label": label,
+                    "violations": zkViolations,
+                    "designViolationCount": zkDesignCount
+                ])
+            }
+            let builtIDs = built.deduplicatedHitRegionIDs()
+            var invalidSSRegions: [String] = []
+            for (idx, r) in built.hitRegions.enumerated() {
+                let rectOK = r.rectPt.origin.x.isFinite && r.rectPt.origin.y.isFinite
+                    && r.rectPt.size.width.isFinite && r.rectPt.size.height.isFinite
+                    && r.rectPt.size.width > 0 && r.rectPt.size.height > 0
+                let clipOK: Bool = {
+                    guard let c = r.clipRectPt, !c.isNull else { return true }
+                    return c.origin.x.isFinite && c.origin.y.isFinite && c.size.width.isFinite && c.size.height.isFinite
+                }()
+                if !rectOK || !clipOK {
+                    invalidSSRegions.append(builtIDs[idx])
+                }
+            }
+            if !invalidSSRegions.isEmpty {
+                failedSuperspaceGeometrySnapshots.append([
+                    "snapshotIndex": snapIdx,
+                    "label": label,
+                    "invalidCount": invalidSSRegions.count,
+                    "invalidIDs": invalidSSRegions
+                ])
+            }
             state.applyScrollMetrics(from: built)
             guard let out = view.renderer.encodeOffscreenDisplayP3(
                 scene: built,
@@ -212,10 +263,20 @@ enum AgentInspectCLI {
             ) else {
                 throw InspectError.offscreenEncodeFailed
             }
-            return RenderSnapshot(scene: built, image: out.image, prepareMs: prepareMs, gpuMs: out.gpuMs)
+            return RenderSnapshot(
+                scene: built,
+                image: out.image,
+                prepareMs: prepareMs,
+                gpuMs: out.gpuMs,
+                zeroKitAuditPassed: zkPassed,
+                zeroKitAuditViolations: zkViolations,
+                zeroKitDesignViolationCount: zkDesignCount,
+                zeroKitHitRegionCount: zkHitCount,
+                zeroKitInteractiveRegionCount: zkInteractiveCount
+            )
         }
 
-        var snap = try captureSnapshot()
+        var snap = try captureSnapshot(label: "initial")
         var actionLog: [[String: Any]] = []
         var failedDiagnoses: [[String: Any]] = []
         var failedActions: [[String: Any]] = []
@@ -690,6 +751,32 @@ enum AgentInspectCLI {
         let colorSpaceName = (snap.image.colorSpace?.name as String?) ?? "unknown"
         let isDisplayP3 = colorSpaceName == (CGColorSpace.displayP3 as String)
 
+        let allSnapshotsZKPassed = failedZeroKitAudits.isEmpty && snap.zeroKitAuditPassed
+        var zkAuditCheck: [String: Any] = [
+            "name": "zerokit_scene_invariants",
+            "passed": allSnapshotsZKPassed,
+            "snapshotsAudited": snapshotCounter,
+            "failedSnapshotCount": failedZeroKitAudits.count,
+            "violationCount": totalZeroKitViolationCount,
+            "designViolationCount": totalZeroKitDesignViolationCount,
+            "zeroKitHitRegionCount": snap.zeroKitHitRegionCount,
+            "zeroKitInteractiveRegionCount": snap.zeroKitInteractiveRegionCount
+        ]
+        if !failedZeroKitAudits.isEmpty {
+            zkAuditCheck["failedSnapshots"] = failedZeroKitAudits
+        }
+        if !snap.zeroKitAuditViolations.isEmpty {
+            zkAuditCheck["violations"] = snap.zeroKitAuditViolations
+        }
+        var ssGeometryCheck: [String: Any] = [
+            "name": "superspace_hit_region_geometry",
+            "passed": failedSuperspaceGeometrySnapshots.isEmpty,
+            "snapshotsAudited": snapshotCounter,
+            "failedSnapshotCount": failedSuperspaceGeometrySnapshots.count
+        ]
+        if !failedSuperspaceGeometrySnapshots.isEmpty {
+            ssGeometryCheck["failedSnapshots"] = failedSuperspaceGeometrySnapshots
+        }
         let checks: [[String: Any]] = [
             ["name": "non_empty_framebuffer", "passed": fbCheck.passed, "lumaRange": fbCheck.lumaRange],
             ["name": "display_p3_color_space", "passed": isDisplayP3, "colorSpace": colorSpaceName],
@@ -698,7 +785,9 @@ enum AgentInspectCLI {
             ["name": "zero_atlas_resets", "passed": view.renderer.activeAtlasResetCount == 0, "resets": view.renderer.activeAtlasResetCount],
             ["name": "zero_failed_diagnoses", "passed": failedDiagnoses.isEmpty, "count": failedDiagnoses.count],
             ["name": "zero_failed_actions", "passed": failedActions.isEmpty, "count": failedActions.count],
-            ["name": "offline_zero_network_requests", "passed": client.scheduledNetworkRequestCount == 0, "count": client.scheduledNetworkRequestCount]
+            ["name": "offline_zero_network_requests", "passed": client.scheduledNetworkRequestCount == 0, "count": client.scheduledNetworkRequestCount],
+            ssGeometryCheck,
+            zkAuditCheck
         ]
         let allPassed = checks.allSatisfy { ($0["passed"] as? Bool) == true }
 
@@ -743,12 +832,20 @@ enum AgentInspectCLI {
         return assertInvariants ? allPassed : true
     }
 
-    private static func rectDTO(_ r: CGRect) -> [String: Double] {
-        [
-            "x": (Double(r.origin.x) * 10).rounded() / 10,
-            "y": (Double(r.origin.y) * 10).rounded() / 10,
-            "w": (Double(r.size.width) * 10).rounded() / 10,
-            "h": (Double(r.size.height) * 10).rounded() / 10
+    private static func rectDTO(_ r: CGRect) -> [String: Any] {
+        func safeCoord(_ v: CGFloat) -> Any {
+            let d = Double(v)
+            guard d.isFinite else { return String(describing: d) }
+            let scaled = d * 10.0
+            guard scaled.isFinite else { return String(describing: d) }
+            let rounded = scaled.rounded() / 10.0
+            return rounded.isFinite ? rounded : String(describing: d)
+        }
+        return [
+            "x": safeCoord(r.origin.x),
+            "y": safeCoord(r.origin.y),
+            "w": safeCoord(r.size.width),
+            "h": safeCoord(r.size.height)
         ]
     }
 

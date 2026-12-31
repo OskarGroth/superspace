@@ -3862,6 +3862,10 @@ public final class WorkspaceState: @unchecked Sendable {
     public let controlSprings = ControlStateStore()
     /// Mirrors macOS `NSWorkspace.accessibilityDisplayShouldReduceMotion` / iOS `UIAccessibility.isReduceMotionEnabled`.
     public var reduceMotionEnabled: Bool = false
+    /// Mirrors macOS `NSWorkspace.accessibilityDisplayShouldReduceTransparency` / iOS `UIAccessibility.isReduceTransparencyEnabled`.
+    public var reduceTransparencyEnabled: Bool = false
+    /// Mirrors macOS `NSWorkspace.accessibilityDisplayShouldIncreaseContrast` / iOS `UIAccessibility.isDarkerSystemColorsEnabled`.
+    public var increaseContrastEnabled: Bool = false
     /// Active routine switch spring IDs tracked for automatic pruning when routines are deleted or hosts switch.
     private var trackedRoutineSwitchIDs: Set<String> = []
 

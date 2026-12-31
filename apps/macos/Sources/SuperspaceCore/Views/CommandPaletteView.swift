@@ -244,7 +244,8 @@ public enum CommandPaletteView {
                 let glassSec = GlyphVibrancy.resolvedGlassSecondary(
                     lightMode: pal.light,
                     contrastFactor: pal.contrastFactor,
-                    fallbackColor: pal.skyTextMuted
+                    fallbackColor: pal.skyTextMuted,
+                    reduceTransparency: state.reduceTransparencyEnabled
                 )
 
                 // Subtle right-aligned quiet `›` chevron indicator for root items that support Stage-2 actions (zero keycap badges!)

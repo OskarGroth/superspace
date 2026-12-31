@@ -23,7 +23,7 @@ final class ZeroKitConvergenceFoundationTests: XCTestCase {
             mipmapped: false
         )
         desc.usage = [.shaderRead]
-        desc.storageMode = .shared
+        desc.storageMode = device.zkCPUAccessibleTextureStorageMode
         let tex = try XCTUnwrap(device.makeTexture(descriptor: desc))
         var pixels = [UInt8](repeating: 0, count: width * height * 4)
         for i in 0..<(width * height) {
@@ -90,11 +90,11 @@ final class ZeroKitConvergenceFoundationTests: XCTestCase {
                 "Obsidian/Opal muted placeholder text must meet WCAG AA >= 4.5:1 on surfaceSubtle (light=\(isLight))"
             )
 
-            MacOSControls.drawPushButton(into: ctx, id: "ss.apply", rect: CGRect(x: 20, y: 20, width: 112, height: 26), title: "Apply", style: .borderedProminent)
+            MacOSControls.drawPushButton(into: ctx, id: "ss.apply", rectPt: CGRect(x: 20, y: 20, width: 112, height: 26), title: "Apply", style: .borderedProminent)
             MacOSControls.drawSwitch(into: ctx, id: "ss.ambient", origin: CGPoint(x: 20, y: 62), label: "Ambient Sky", isOn: true)
-            MacOSControls.drawSlider(into: ctx, id: "ss.intensity", rect: CGRect(x: 20, y: 100, width: 180, height: 18), value: 0.62)
-            MacOSControls.drawSegmentedControl(into: ctx, idPrefix: "ss.mode", rect: CGRect(x: 20, y: 134, width: 210, height: 26), segments: ["Discuss", "Decide", "Observe"], selectedIndex: 1)
-            MacOSControls.drawPopUpButton(into: ctx, id: "ss.backend", rect: CGRect(x: 20, y: 176, width: 164, height: 26), selectedTitle: "Claude Opus")
+            MacOSControls.drawSlider(into: ctx, id: "ss.intensity", rectPt: CGRect(x: 20, y: 100, width: 180, height: 18), value: 0.62)
+            MacOSControls.drawSegmentedControl(into: ctx, idPrefix: "ss.mode", rectPt: CGRect(x: 20, y: 134, width: 210, height: 26), segments: ["Discuss", "Decide", "Observe"], selectedIndex: 1)
+            MacOSControls.drawPopUpButton(into: ctx, id: "ss.backend", rectPt: CGRect(x: 20, y: 176, width: 164, height: 26), selectedTitle: "Claude Opus")
 
             let scene = ctx.finishScene()
             XCTAssertGreaterThanOrEqual(scene.hitRegions.count, 7)

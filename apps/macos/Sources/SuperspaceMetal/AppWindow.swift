@@ -65,6 +65,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     var secondaryFieldSelectionDragging: SecondaryTextFieldID? = nil
     lazy var accessibilityBridge = WorkspaceAccessibilityBridge(hostView: self)
     private var lastAXComposerFocused: Bool = false
+    private let gpuErrorRecoveryTracker = LiveGPUErrorRecoveryTracker()
     private var lastAXComposerText: String = ""
     private var lastAXComposerSelection: NSRange = NSRange(location: 0, length: 0)
     private var lastAXSecondaryFieldId: SecondaryTextFieldID? = nil
@@ -428,6 +429,43 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             img.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1.0)
             NSGraphicsContext.restoreGraphicsState()
             return rep.cgImage
+        }
+
+        // Wire submission-aware live GPU completion & error recovery so a failed command buffer
+        // never leaves invisible interactive hit-testing or accessibility geometry active at 0 Hz,
+        // never rolls back into a mismatched session/modal, and halts automatic retries on exhaustion.
+        renderer.onLiveSubmissionCompleted = { [weak self] submissionID in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let completion = self.gpuErrorRecoveryTracker.recordCompleted(
+                    submissionID: submissionID,
+                    currentSessionId: self.state.activeSessionId,
+                    currentModalEpoch: self.state.modalInstanceEpoch
+                )
+                if completion.shouldPublishConfirmedScene, let confirmed = completion.confirmedScene {
+                    self.applyPresentedSceneGeometry(confirmed)
+                }
+            }
+        }
+        renderer.onCommandBufferError = { [weak self] submissionID, _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let decision = self.gpuErrorRecoveryTracker.recordError(
+                    submissionID: submissionID,
+                    currentSessionId: self.state.activeSessionId,
+                    currentModalEpoch: self.state.modalInstanceEpoch
+                )
+                if decision.isRetryExhausted {
+                    self.displayLink?.isPaused = true
+                    self.state.isDisplaySuspended = true
+                }
+                if decision.shouldRollbackPublishedScene {
+                    self.applyPresentedSceneGeometry(decision.rollbackScene)
+                }
+                if decision.shouldRetry && !self.isWindowOccluded {
+                    self.requestRender()
+                }
+            }
         }
 
         // Wire lazy authenticated inline chat image texture fetching
@@ -4241,11 +4279,14 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             object: win,
             queue: .main
         ) { [weak self] _ in
-            guard let self else { return }
-            self.beginAppNapOptOutIfNeeded()
-            self.caretBlinkStartTime = CACurrentMediaTime()
-            self.ensureCaretBlinkTimerState()
-            self.requestRender()
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.gpuErrorRecoveryTracker.resetRetryBudgetForRecovery()
+                self.beginAppNapOptOutIfNeeded()
+                self.caretBlinkStartTime = CACurrentMediaTime()
+                self.ensureCaretBlinkTimerState()
+                self.requestRender()
+            }
         }
 
         windowDidBecomeKeyObserver = NotificationCenter.default.addObserver(
@@ -4253,10 +4294,13 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             object: win,
             queue: .main
         ) { [weak self] _ in
-            guard let self else { return }
-            self.caretBlinkStartTime = CACurrentMediaTime()
-            self.ensureCaretBlinkTimerState()
-            self.requestRender()
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.gpuErrorRecoveryTracker.resetRetryBudgetForRecovery()
+                self.caretBlinkStartTime = CACurrentMediaTime()
+                self.ensureCaretBlinkTimerState()
+                self.requestRender()
+            }
         }
 
         windowDidResignKeyObserver = NotificationCenter.default.addObserver(
@@ -4274,6 +4318,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
 
         state.reduceMotionEnabled = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        state.reduceTransparencyEnabled = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        state.increaseContrastEnabled = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
         accessibilityDisplayOptionsObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
             object: nil,
@@ -4281,6 +4327,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         ) { [weak self] _ in
             guard let self else { return }
             self.state.reduceMotionEnabled = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            self.state.reduceTransparencyEnabled = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+            self.state.increaseContrastEnabled = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
             self.state.markDirty()
             self.requestRender()
         }
@@ -5126,13 +5174,34 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     /// PTY output, resize, or a new Chromium `IOSurface` frame arrives.
     /// When `immediateWake` is `true` after waking from `0Hz` idle, submits one frame immediately
     /// instead of waiting up to one full vsync for the next `CADisplayLink` callback.
+    /// Unified interactive geometry publication/clear path across normal frames, recovery completions,
+    /// rollbacks, and fail-closed GPU error clears so hit-testing, SwiftUI preview sizing, click-through
+    /// rects, desktop self-immunity, and accessibility state stay 100% consistent.
+    private func applyPresentedSceneGeometry(_ scene: RenderScene?) {
+        if let scene {
+            renderer.commitPresentedScene(scene)
+            if state.companionSlots.contains(.swiftui) {
+                syncSwiftUISizeAndAppearance()
+            }
+            spaceSurfaceController.sync(state: state, scene: scene, inHarnessMode: inHarnessMode)
+            _ = refreshDesktopSelfImmunityCacheOnMain(scene: scene)
+            accessibilityBridge.syncNotifications(for: scene)
+        } else {
+            renderer.clearPresentedScene()
+            spaceSurfaceController.sync(state: state, scene: nil, inHarnessMode: inHarnessMode)
+            _ = refreshDesktopSelfImmunityCacheOnMain(scene: nil)
+            accessibilityBridge.clearPresentedAccessibilityState()
+        }
+    }
+
     func requestRender(immediateWake: Bool = false) {
         let wake = { [weak self] in
             guard let self else { return }
             self.syncLocalMotorContextGate()
             // Do not undo idle reclamation or reacquire latency-critical App Nap exemption
-            // when background PTY/SSE updates arrive while the window is hidden, occluded, or miniaturized.
-            if self.isHiddenOrOccludedForSuspension {
+            // when background PTY/SSE updates arrive while the window is hidden, occluded, miniaturized,
+            // or paused after exhausting live GPU error retries.
+            if self.isHiddenOrOccludedForSuspension || (self.gpuErrorRecoveryTracker.isRetryExhausted && !self.inHarnessMode) {
                 return
             }
             self.cancelIdleMemoryReclaim()
@@ -5206,6 +5275,13 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         preferredScale: CGFloat? = nil
     ) -> Bool {
         guard !isRenderingFrame else { return false }
+        // Halt CPU scene prep & automatic GPU submissions immediately once persistent command buffer
+        // errors exhaust the retry budget until a deliberate recovery trigger resets the budget.
+        if gpuErrorRecoveryTracker.isRetryExhausted && !inHarnessMode {
+            displayLink?.isPaused = true
+            state.isDisplaySuspended = true
+            return false
+        }
         isRenderingFrame = true
         defer { isRenderingFrame = false }
         renderer.beginFrame()
@@ -5365,52 +5441,55 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
 
         if presented {
-            renderer.commitPresentedScene(scene)
-            if state.companionSlots.contains(.swiftui) {
-                syncSwiftUISizeAndAppearance()
-            }
-            spaceSurfaceController.sync(state: state, scene: scene, inHarnessMode: inHarnessMode)
-            refreshDesktopSelfImmunityCacheOnMain(scene: scene)
-            accessibilityBridge.syncNotifications(for: scene)
+            let deferPublish = gpuErrorRecoveryTracker.shouldDeferUnconfirmedScenePublication
+            gpuErrorRecoveryTracker.recordSubmitted(
+                submissionID: renderer.lastSubmittedZeroKitSubmissionID,
+                scene: scene,
+                modalEpoch: state.modalInstanceEpoch,
+                deferredPublication: deferPublish
+            )
+            if !deferPublish {
+                applyPresentedSceneGeometry(scene)
 
-            let curComposerText = state.composerEditor.text
-            if curComposerText != lastAXComposerText {
-                let prevComposerText = lastAXComposerText
-                lastAXComposerText = curComposerText
-                accessibilityBridge.postComposerValueChanged()
-                state.noteComposerTyping(
-                    text: curComposerText,
-                    caretUTF16: state.composerEditor.selectedNSRange.location,
-                    previousText: prevComposerText
-                )
-            }
-            let curComposerSel = state.composerEditor.selectedNSRange
-            if curComposerSel != lastAXComposerSelection {
-                lastAXComposerSelection = curComposerSel
-                accessibilityBridge.postComposerSelectionChanged()
-            }
-            // Lightweight secondary field AX notifications (strictly never leak plaintext for secure pairHostCode!)
-            if let fid = curFocusedSecondary, fid != .pairHostCode {
-                let snap = secondaryEditorSnapshot(for: fid)
-                if lastAXSecondaryFieldId != fid {
-                    lastAXSecondaryFieldId = fid
-                    lastAXSecondaryText = snap.text
-                    lastAXSecondarySelection = snap.selectedNSRange
-                } else {
-                    if snap.text != lastAXSecondaryText {
-                        lastAXSecondaryText = snap.text
-                        accessibilityBridge.postSecondaryFieldValueChanged(fid)
-                    }
-                    let sel = snap.selectedNSRange
-                    if sel != lastAXSecondarySelection {
-                        lastAXSecondarySelection = sel
-                        accessibilityBridge.postSecondaryFieldSelectionChanged(fid)
-                    }
+                let curComposerText = state.composerEditor.text
+                if curComposerText != lastAXComposerText {
+                    let prevComposerText = lastAXComposerText
+                    lastAXComposerText = curComposerText
+                    accessibilityBridge.postComposerValueChanged()
+                    state.noteComposerTyping(
+                        text: curComposerText,
+                        caretUTF16: state.composerEditor.selectedNSRange.location,
+                        previousText: prevComposerText
+                    )
                 }
-            } else if lastAXSecondaryFieldId != nil {
-                lastAXSecondaryFieldId = nil
-                lastAXSecondaryText = ""
-                lastAXSecondarySelection = NSRange(location: 0, length: 0)
+                let curComposerSel = state.composerEditor.selectedNSRange
+                if curComposerSel != lastAXComposerSelection {
+                    lastAXComposerSelection = curComposerSel
+                    accessibilityBridge.postComposerSelectionChanged()
+                }
+                // Lightweight secondary field AX notifications (strictly never leak plaintext for secure pairHostCode!)
+                if let fid = curFocusedSecondary, fid != .pairHostCode {
+                    let snap = secondaryEditorSnapshot(for: fid)
+                    if lastAXSecondaryFieldId != fid {
+                        lastAXSecondaryFieldId = fid
+                        lastAXSecondaryText = snap.text
+                        lastAXSecondarySelection = snap.selectedNSRange
+                    } else {
+                        if snap.text != lastAXSecondaryText {
+                            lastAXSecondaryText = snap.text
+                            accessibilityBridge.postSecondaryFieldValueChanged(fid)
+                        }
+                        let sel = snap.selectedNSRange
+                        if sel != lastAXSecondarySelection {
+                            lastAXSecondarySelection = sel
+                            accessibilityBridge.postSecondaryFieldSelectionChanged(fid)
+                        }
+                    }
+                } else if lastAXSecondaryFieldId != nil {
+                    lastAXSecondaryFieldId = nil
+                    lastAXSecondaryText = ""
+                    lastAXSecondarySelection = NSRange(location: 0, length: 0)
+                }
             }
         } else {
             // Keep dirty so the next vsync retries presentation instead of stalling on a stale frame.

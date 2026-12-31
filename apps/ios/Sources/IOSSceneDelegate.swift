@@ -37,7 +37,11 @@ final class IOSSceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 
     func sceneDidBecomeActive(_ scene: UIScene) {
-        rootCanvasController?.resumeMetalLoop()
+        rootCanvasController?.handleDidBecomeActive()
+    }
+
+    func sceneWillResignActive(_ scene: UIScene) {
+        rootCanvasController?.handleWillResignActive()
     }
 
     func sceneDidEnterBackground(_ scene: UIScene) {

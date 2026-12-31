@@ -41,7 +41,7 @@ final class ZeroKitPhase2EngineCutoverTests: XCTestCase {
             mipmapped: false
         )
         desc.usage = [.shaderRead]
-        desc.storageMode = .shared
+        desc.storageMode = device.zkCPUAccessibleTextureStorageMode
         let tex = try XCTUnwrap(device.makeTexture(descriptor: desc))
         var pixels = [UInt8](repeating: 0, count: width * height * 4)
         for i in 0..<(width * height) {
@@ -497,7 +497,7 @@ final class ZeroKitPhase2EngineCutoverTests: XCTestCase {
         let texH = 64
         let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: texW, height: texH, mipmapped: false)
         desc.usage = [.shaderRead]
-        desc.storageMode = .shared
+        desc.storageMode = device.zkCPUAccessibleTextureStorageMode
         let tex = try XCTUnwrap(device.makeTexture(descriptor: desc))
         var pixels = [UInt8](repeating: 0, count: texW * texH * 4)
         for y in 0..<texH {
@@ -614,7 +614,10 @@ final class ZeroKitPhase2EngineCutoverTests: XCTestCase {
             swiftuiProvider: swProvider
         )
 
-        // Install a deterministic symbol rasterizer on `renderer.atlas` BEFORE ZeroKit initializes and verify propagation.
+        // Install a deterministic symbol rasterizer on `renderer.atlas` and restore the shared ZeroKit atlas
+        // rasterizer on exit so subsequent tests never observe a leaked stub.
+        let savedZKRasterizer = renderer.zeroKitCompositor.atlas.symbolRasterizer
+        defer { renderer.zeroKitCompositor.atlas.symbolRasterizer = savedZKRasterizer }
         let symColorSpace = CGColorSpaceCreateDeviceRGB()
         var rasterizerCallCount = 0
         renderer.atlas.symbolRasterizer = { _, _, _, _ in
@@ -763,5 +766,325 @@ final class ZeroKitPhase2EngineCutoverTests: XCTestCase {
         _ = try XCTUnwrap(renderer.encodeOffscreenDisplayP3(scene: s10, state: state, forceContoursRefresh: false))
         XCTAssertEqual(ext.backdropShaderRenderCount, afterStaticCommit + 1, "Static backdrop must re-render after cache invalidation/resize")
         XCTAssertTrue(ext.backdropFadePipelineCache !== ext.contoursFadePipelineCache, "Blended blit and direct contours fade must use separate pipeline caches")
+    }
+
+    // MARK: - 9. ZeroKit v2.0.1 Scene Invariant Audit, GPU Suspension, Error Recovery & Accessibility Forwarding
+
+    @MainActor
+    func testZeroKitSceneAuditInvariantsAcrossDarkAndLight() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let renderer = try MetalRenderer(
+            device: device,
+            webProvider: StubWebProvider(),
+            terminalProvider: StubTerminalProvider()
+        )
+        for isLight in [false, true] {
+            for mode in ["workspace", "settings", "palette"] {
+                let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: true)
+                state.populateOfflineFallbackIfEmpty()
+                state.setPresentationMode(.window, summoned: true, immediate: true)
+                state.setLightMode(isLight, immediate: true)
+                if mode == "settings" {
+                    state.setPrimarySlot(.settings)
+                    state.snapSpaceSlotTransitions()
+                } else if mode == "palette" {
+                    renderer.commandPalette.open(state: state)
+                }
+                _ = renderer.prepareScene(state: state, windowW: 1120, windowH: 720, scale: 2.0, publishScene: false)
+                let report = try XCTUnwrap(
+                    renderer.auditLastZeroKitScene(),
+                    "auditLastZeroKitScene() must return a report right after prepareScene (light=\(isLight), mode=\(mode))"
+                )
+                XCTAssertTrue(
+                    report.allPassed,
+                    "ZeroKit RenderScene invariants must pass (light=\(isLight), mode=\(mode)): \(report.violations)"
+                )
+                XCTAssertTrue(
+                    report.designViolations.isEmpty,
+                    "ZeroKit GPU design polarity audit must report 0 violations (light=\(isLight), mode=\(mode)): \(report.designViolations)"
+                )
+                if mode == "settings" {
+                    XCTAssertGreaterThan(
+                        report.interactiveRegionCount, 0,
+                        "Settings scene must emit native ZeroKitUI interactive controls so structural auditing is non-vacuous (light=\(isLight))"
+                    )
+                }
+                if mode == "palette" {
+                    renderer.commandPalette.close()
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testGPUSuspensionBlocksOffscreenEncodeAndResumesCleanly() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let renderer = try MetalRenderer(
+            device: device,
+            webProvider: StubWebProvider(),
+            terminalProvider: StubTerminalProvider()
+        )
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: true)
+        state.populateOfflineFallbackIfEmpty()
+        state.setPresentationMode(.window, summoned: true, immediate: true)
+        state.setLightMode(false, immediate: true)
+
+        XCTAssertFalse(renderer.isGPUWorkSuspended)
+        renderer.suspendGPUWork()
+        defer { renderer.resumeGPUWork() }
+        XCTAssertTrue(renderer.isGPUWorkSuspended)
+
+        let suspendedScene = renderer.prepareScene(state: state, windowW: 640, windowH: 420, scale: 2.0, publishScene: false)
+        XCTAssertNil(
+            renderer.encodeOffscreenDisplayP3(scene: suspendedScene, state: state),
+            "Offscreen GPU submission must fail closed while GPU work is suspended"
+        )
+        XCTAssertEqual(renderer.pendingZeroKitCompletionBoxCount, 0)
+
+        renderer.resumeGPUWork()
+        XCTAssertFalse(renderer.isGPUWorkSuspended)
+
+        let resumedScene = renderer.prepareScene(state: state, windowW: 640, windowH: 420, scale: 2.0, publishScene: false)
+        let out = try XCTUnwrap(
+            renderer.encodeOffscreenDisplayP3(scene: resumedScene, state: state),
+            "Offscreen GPU submission must succeed cleanly immediately after resumeGPUWork()"
+        )
+        XCTAssertTrue(MetalRenderer.verifyNonBlankFramebuffer(out.image).passed)
+    }
+
+    @MainActor
+    func testLiveGPUErrorRecoveryAndCommandBufferErrorInvalidation() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let renderer = try MetalRenderer(
+            device: device,
+            webProvider: StubWebProvider(),
+            terminalProvider: StubTerminalProvider()
+        )
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: true)
+        state.populateOfflineFallbackIfEmpty()
+        state.setPresentationMode(.window, summoned: true, immediate: true)
+        state.setLightMode(false, immediate: true)
+        state.backdropConfig.speed = 0.0
+
+        // 1. Unit-verify submission-aware LiveGPUErrorRecoveryTracker state transitions
+        //    (nil-session & modal-epoch fail-closed rollback, overlapping failures reaching exhaustion,
+        //    overlapping deferred completions publishing each scene, stale late completion rejection,
+        //    and resetRetryBudgetForRecovery preserving deferral until a validated GPU completion).
+        let tracker = LiveGPUErrorRecoveryTracker(maxConsecutiveRetries: 2)
+        let s1 = renderer.prepareScene(state: state, windowW: 640, windowH: 420, scale: 2.0, publishScene: false)
+        let s2 = renderer.prepareScene(state: state, windowW: 640, windowH: 420, scale: 2.0, publishScene: false)
+        let s3 = renderer.prepareScene(state: state, windowW: 640, windowH: 420, scale: 2.0, publishScene: false)
+        let curSession = s2.activeSessionId
+
+        // Error before any confirmed scene -> fail-closed (no rollback scene, interaction suspended, retry permitted).
+        tracker.recordSubmitted(submissionID: 1, scene: s1, modalEpoch: 1, deferredPublication: false)
+        let e1 = tracker.recordError(submissionID: 1, currentSessionId: curSession, currentModalEpoch: 1)
+        XCTAssertTrue(e1.isLatestSubmission)
+        XCTAssertNil(e1.rollbackScene)
+        XCTAssertTrue(e1.shouldRetry)
+        XCTAssertFalse(e1.isRetryExhausted)
+        XCTAssertTrue(e1.interactionSuspended)
+        XCTAssertTrue(tracker.shouldDeferUnconfirmedScenePublication)
+
+        // Overlapping deferred recovery submissions (2 and 3): BOTH must publish when confirmed on GPU!
+        tracker.recordSubmitted(submissionID: 2, scene: s2, modalEpoch: 1, deferredPublication: true)
+        tracker.recordSubmitted(submissionID: 3, scene: s3, modalEpoch: 1, deferredPublication: true)
+        let c2 = tracker.recordCompleted(submissionID: 2, currentSessionId: curSession, currentModalEpoch: 1)
+        XCTAssertTrue(c2.isFreshCompletion)
+        XCTAssertEqual(c2.confirmedScene?.sceneID, s2.sceneID)
+        XCTAssertTrue(c2.shouldPublishConfirmedScene, "First deferred recovery submission must publish on completion")
+        XCTAssertTrue(tracker.shouldDeferUnconfirmedScenePublication, "Remaining deferred submission #3 keeps recovery deferral active")
+
+        let c3 = tracker.recordCompleted(submissionID: 3, currentSessionId: curSession, currentModalEpoch: 1)
+        XCTAssertTrue(c3.isFreshCompletion)
+        XCTAssertEqual(c3.confirmedScene?.sceneID, s3.sceneID)
+        XCTAssertTrue(c3.shouldPublishConfirmedScene, "Second overlapping deferred recovery submission MUST also publish on completion")
+        XCTAssertEqual(tracker.consecutiveErrorCount, 0)
+        XCTAssertFalse(tracker.shouldDeferUnconfirmedScenePublication)
+
+        // Nil-session mismatch rollback MUST fail closed (confirmed scene has non-nil activeSessionId; current session is nil).
+        tracker.recordSubmitted(submissionID: 4, scene: s3, modalEpoch: 1, deferredPublication: false)
+        let nilSessionErr = tracker.recordError(submissionID: 4, currentSessionId: nil, currentModalEpoch: 1)
+        XCTAssertNil(nilSessionErr.rollbackScene, "Rollback when currentSessionId is nil must fail closed instead of restoring a stale session")
+        XCTAssertTrue(nilSessionErr.interactionSuspended)
+        XCTAssertTrue(tracker.shouldDeferUnconfirmedScenePublication)
+
+        // Deliberate recovery reset clears exhaustion/count while PRESERVING deferred publication until a validated completion!
+        tracker.resetRetryBudgetForRecovery()
+        XCTAssertFalse(tracker.isRetryExhausted)
+        XCTAssertTrue(
+            tracker.shouldDeferUnconfirmedScenePublication,
+            "resetRetryBudgetForRecovery must preserve publication deferral until a validated GPU completion arrives"
+        )
+
+        // Late completion from a mismatched session/modal MUST NOT publish stale interaction.
+        tracker.recordSubmitted(submissionID: 5, scene: s2, modalEpoch: 1, deferredPublication: true)
+        let mismatchedComp = tracker.recordCompleted(submissionID: 5, currentSessionId: "other-session", currentModalEpoch: 1)
+        XCTAssertFalse(mismatchedComp.shouldPublishConfirmedScene)
+        XCTAssertNil(mismatchedComp.confirmedScene)
+        XCTAssertTrue(tracker.shouldDeferUnconfirmedScenePublication)
+
+        // Continuous overlapping GPU failures (each with a newer submission pending) MUST still reach exhaustion!
+        for subID: UInt64 in 6...10 {
+            tracker.recordSubmitted(submissionID: subID, scene: s3, modalEpoch: 1, deferredPublication: true)
+            tracker.recordSubmitted(submissionID: subID + 1, scene: s3, modalEpoch: 1, deferredPublication: true)
+            let overlapErr = tracker.recordError(submissionID: subID, currentSessionId: curSession, currentModalEpoch: 1)
+            XCTAssertFalse(overlapErr.isLatestSubmission)
+        }
+        XCTAssertTrue(tracker.isRetryExhausted, "Overlapping consecutive failures must reach isRetryExhausted")
+        XCTAssertGreaterThanOrEqual(tracker.consecutiveErrorCount, 5)
+
+        // Mismatched completion while exhausted MUST NOT silently restore the exhausted retry budget!
+        let staleCompWhileExhausted = tracker.recordCompleted(submissionID: 11, currentSessionId: "wrong-session", currentModalEpoch: 1)
+        XCTAssertFalse(staleCompWhileExhausted.shouldPublishConfirmedScene)
+        XCTAssertTrue(tracker.isRetryExhausted, "Stale/mismatched completion must NEVER clear retry exhaustion")
+
+        // Published submission failing while a newer *deferred* submission is pending MUST still trigger rollback!
+        let overlapTracker = LiveGPUErrorRecoveryTracker(maxConsecutiveRetries: 3)
+        overlapTracker.recordSubmitted(submissionID: 1, scene: s1, modalEpoch: 1, deferredPublication: false)
+        _ = overlapTracker.recordCompleted(submissionID: 1, currentSessionId: curSession, currentModalEpoch: 1)
+        overlapTracker.recordSubmitted(submissionID: 2, scene: s2, modalEpoch: 1, deferredPublication: false)
+        overlapTracker.recordSubmitted(submissionID: 3, scene: s3, modalEpoch: 1, deferredPublication: false)
+        _ = overlapTracker.recordError(submissionID: 2, currentSessionId: curSession, currentModalEpoch: 1)
+        overlapTracker.recordSubmitted(submissionID: 4, scene: s3, modalEpoch: 1, deferredPublication: true)
+        let err3 = overlapTracker.recordError(submissionID: 3, currentSessionId: curSession, currentModalEpoch: 1)
+        XCTAssertTrue(err3.shouldRollbackPublishedScene, "Failed currently-published scene #3 must roll back even with deferred #4 pending")
+        XCTAssertEqual(err3.rollbackScene?.sceneID, s1.sceneID)
+
+        // 2. Deterministic error callback injection on MetalRenderer:
+        //    verifies error count increment, forwarded callback, and static backdrop cache invalidation!
+        let primeScene = renderer.prepareScene(state: state, windowW: 640, windowH: 420, scale: 2.0, publishScene: false)
+        _ = try XCTUnwrap(renderer.encodeOffscreenDisplayP3(scene: primeScene, state: state, forceContoursRefresh: false))
+        let countAfterPrime = renderer.zeroKitExtension.backdropShaderRenderCount
+
+        // Sanity: static backdrop reuses cache before error.
+        let cachedScene = renderer.prepareScene(state: state, windowW: 640, windowH: 420, scale: 2.0, publishScene: false)
+        _ = try XCTUnwrap(renderer.encodeOffscreenDisplayP3(scene: cachedScene, state: state, forceContoursRefresh: false))
+        XCTAssertEqual(renderer.zeroKitExtension.backdropShaderRenderCount, countAfterPrime)
+
+        final class CallbackSpy: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _ids: [UInt64] = []
+            func record(_ id: UInt64) { lock.lock(); _ids.append(id); lock.unlock() }
+            var ids: [UInt64] { lock.lock(); defer { lock.unlock() }; return _ids }
+        }
+        let spy = CallbackSpy()
+        renderer.onCommandBufferError = { subID, _ in spy.record(subID) }
+
+        XCTAssertEqual(renderer.gpuCommandBufferErrorCount, 0)
+        renderer.zeroKitCompositor.onCommandBufferError?(77, nil)
+        XCTAssertEqual(renderer.gpuCommandBufferErrorCount, 1)
+        XCTAssertEqual(spy.ids, [77])
+
+        // Next static frame MUST re-render contoursFragment because onCommandBufferError invalidated the cache!
+        let recoveredScene = renderer.prepareScene(state: state, windowW: 640, windowH: 420, scale: 2.0, publishScene: false)
+        _ = try XCTUnwrap(renderer.encodeOffscreenDisplayP3(scene: recoveredScene, state: state, forceContoursRefresh: false))
+        XCTAssertEqual(
+            renderer.zeroKitExtension.backdropShaderRenderCount,
+            countAfterPrime + 1,
+            "onCommandBufferError must invalidate the cached Living Backdrop so the next frame re-renders cleanly"
+        )
+    }
+
+    @MainActor
+    func testAccessibilityDisplayOptionsForwardAndRenderCleanly() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let renderer = try MetalRenderer(
+            device: device,
+            webProvider: StubWebProvider(),
+            terminalProvider: StubTerminalProvider()
+        )
+
+        func cgImagePixelBytes(_ image: CGImage) -> Data? {
+            let w = image.width
+            let h = image.height
+            guard w > 0, h > 0 else { return nil }
+            let bpr = w * 4
+            var data = Data(count: bpr * h)
+            let ok = data.withUnsafeMutableBytes { raw -> Bool in
+                guard let base = raw.baseAddress,
+                      let ctx = CGContext(
+                          data: base,
+                          width: w,
+                          height: h,
+                          bitsPerComponent: 8,
+                          bytesPerRow: bpr,
+                          space: CGColorSpaceCreateDeviceRGB(),
+                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                      ) else { return false }
+                ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+                return true
+            }
+            return ok ? data : nil
+        }
+
+        for isLight in [false, true] {
+            // Positive & negative control on Command Palette (Liquid Glass + vibrant labels -> Reduce Transparency opaque fallback).
+            let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: true)
+            state.populateOfflineFallbackIfEmpty()
+            state.setPresentationMode(.window, summoned: true, immediate: true)
+            state.setLightMode(isLight, immediate: true)
+            renderer.commandPalette.open(state: state)
+            defer { renderer.commandPalette.close() }
+
+            // Baseline: Reduce Transparency OFF, Increase Contrast OFF -> emits vibrant glyphs over Liquid Glass.
+            state.reduceTransparencyEnabled = false
+            state.increaseContrastEnabled = false
+            let glassScene = renderer.prepareScene(state: state, windowW: 960, windowH: 640, scale: 2.0, publishScene: false)
+            XCTAssertFalse(renderer.zeroKitReduceTransparencyActive)
+            XCTAssertFalse(renderer.zeroKitIncreaseContrastActive)
+            XCTAssertGreaterThan(
+                renderer.lastZeroKitVibrantGlyphCount, 0,
+                "Baseline Command Palette over Liquid Glass must emit vibrant glyphs (light=\(isLight))"
+            )
+            let glassAudit = try XCTUnwrap(renderer.auditLastZeroKitScene())
+            XCTAssertTrue(glassAudit.allPassed, "Baseline palette audit must pass (light=\(isLight)): \(glassAudit.violations)")
+            let glassOut = try XCTUnwrap(renderer.encodeOffscreenDisplayP3(scene: glassScene, state: state))
+            let glassBytes = try XCTUnwrap(cgImagePixelBytes(glassOut.image))
+
+            // Isolated Reduce Transparency toggle ONLY: MUST suppress 100% of vibrant glyphs on opaque fallback!
+            state.reduceTransparencyEnabled = true
+            state.increaseContrastEnabled = false
+            let reducedOnlyScene = renderer.prepareScene(state: state, windowW: 960, windowH: 640, scale: 2.0, publishScene: false)
+            XCTAssertTrue(renderer.zeroKitReduceTransparencyActive, "reduceTransparency must forward into ZeroKit RenderContext")
+            XCTAssertFalse(renderer.zeroKitIncreaseContrastActive)
+            XCTAssertEqual(
+                renderer.lastZeroKitVibrantGlyphCount, 0,
+                "Isolated Reduce Transparency MUST emit zero vibrant glyphs over opaque fallback (light=\(isLight))"
+            )
+            let reducedOnlyAudit = try XCTUnwrap(renderer.auditLastZeroKitScene())
+            XCTAssertTrue(
+                reducedOnlyAudit.allPassed,
+                "Command Palette under isolated Reduce Transparency must pass GPU polarity audit (light=\(isLight)): \(reducedOnlyAudit.violations)"
+            )
+            let reducedOnlyOut = try XCTUnwrap(renderer.encodeOffscreenDisplayP3(scene: reducedOnlyScene, state: state))
+            let reducedOnlyBytes = try XCTUnwrap(cgImagePixelBytes(reducedOnlyOut.image))
+            XCTAssertNotEqual(
+                glassBytes, reducedOnlyBytes,
+                "Isolated Reduce Transparency toggle must visibly change rendered glass to opaque backing (light=\(isLight))"
+            )
+
+            // Combined Reduce Transparency ON + Increase Contrast ON
+            state.increaseContrastEnabled = true
+            state.reduceMotionEnabled = true
+            let opaqueScene = renderer.prepareScene(state: state, windowW: 960, windowH: 640, scale: 2.0, publishScene: false)
+            XCTAssertTrue(renderer.zeroKitIncreaseContrastActive, "increaseContrast must forward into ZeroKit RenderContext")
+            XCTAssertEqual(renderer.lastZeroKitVibrantGlyphCount, 0)
+            let opaqueAudit = try XCTUnwrap(renderer.auditLastZeroKitScene())
+            XCTAssertTrue(
+                opaqueAudit.allPassed,
+                "Command Palette under Reduce Transparency + Increase Contrast must pass GPU polarity & vibrancy audit (light=\(isLight)): \(opaqueAudit.violations)"
+            )
+            let opaqueOut = try XCTUnwrap(renderer.encodeOffscreenDisplayP3(scene: opaqueScene, state: state))
+            XCTAssertTrue(MetalRenderer.verifyNonBlankFramebuffer(opaqueOut.image).passed)
+        }
     }
 }

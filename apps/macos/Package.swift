@@ -14,7 +14,7 @@ let package = Package(
         .executable(name: "superspace-sim-host", targets: ["SuperspaceSimHost"])
     ],
     dependencies: [
-        .package(url: "https://github.com/OskarGroth/ZeroKit.git", revision: "fe4a1dccf9ad33b7bb3f19df1287c197a8d768c4")
+        .package(url: "https://github.com/OskarGroth/ZeroKit.git", revision: "727e5e21db229b8c898508f05269609c889635be")
     ],
     targets: [
         .target(

@@ -1106,7 +1106,11 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
         guard ok else { return nil }
         let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
         desc.usage = [.shaderRead]
+        #if os(macOS)
+        desc.storageMode = device.hasUnifiedMemory ? .shared : .managed
+        #else
         desc.storageMode = .shared
+        #endif
         guard let tex = device.makeTexture(descriptor: desc) else { return nil }
         buf.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
@@ -2239,7 +2243,11 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
             mipmapped: false
         )
         stagingDesc.usage = [.shaderRead]
+        #if os(macOS)
+        stagingDesc.storageMode = device.hasUnifiedMemory ? .shared : .managed
+        #else
         stagingDesc.storageMode = .shared
+        #endif
         guard let stagingTex = device.makeTexture(descriptor: stagingDesc),
               let cmdBuf = commandQueue.makeCommandBuffer(),
               let blit = cmdBuf.makeBlitCommandEncoder() else {
@@ -2258,6 +2266,11 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
                 destinationLevel: 0,
                 destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0)
             )
+            #if os(macOS)
+            if stagingTex.storageMode == .managed {
+                blit.synchronize(resource: stagingTex)
+            }
+            #endif
             blit.endEncoding()
             cmdBuf.commit()
             cmdBuf.waitUntilCompleted()

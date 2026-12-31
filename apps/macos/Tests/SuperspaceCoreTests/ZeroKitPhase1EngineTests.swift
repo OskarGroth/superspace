@@ -146,7 +146,11 @@ final class ZeroKitPhase1EngineTests: XCTestCase {
             mipmapped: false
         )
         texDesc.usage = [.renderTarget, .shaderRead]
+        #if os(macOS)
+        texDesc.storageMode = device.hasUnifiedMemory ? .shared : .managed
+        #else
         texDesc.storageMode = .shared
+        #endif
         let dstTex = try XCTUnwrap(device.makeTexture(descriptor: texDesc))
 
         let dummyDesc = MTLTextureDescriptor.texture2DDescriptor(
@@ -156,7 +160,11 @@ final class ZeroKitPhase1EngineTests: XCTestCase {
             mipmapped: false
         )
         dummyDesc.usage = [.shaderRead]
+        #if os(macOS)
+        dummyDesc.storageMode = device.hasUnifiedMemory ? .shared : .managed
+        #else
         dummyDesc.storageMode = .shared
+        #endif
         let dummyTex = try XCTUnwrap(device.makeTexture(descriptor: dummyDesc))
 
         // Border-only rect: transparent fill (0,0,0,0), white border at 50% alpha (1,1,1,0.5), 6px wide.
@@ -188,6 +196,13 @@ final class ZeroKitPhase1EngineTests: XCTestCase {
         enc.setFragmentBytes(&passU, length: MemoryLayout<UIPassUniformsGPU>.stride, index: 0)
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: 1)
         enc.endEncoding()
+        #if os(macOS)
+        if dstTex.storageMode == .managed {
+            let blit = try XCTUnwrap(cmdBuf.makeBlitCommandEncoder(), "Managed texture readback requires blit synchronization")
+            blit.synchronize(resource: dstTex)
+            blit.endEncoding()
+        }
+        #endif
         cmdBuf.commit()
         cmdBuf.waitUntilCompleted()
         XCTAssertEqual(cmdBuf.status, .completed)

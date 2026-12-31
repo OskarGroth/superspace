@@ -120,7 +120,9 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
 
     private var displayLink: CADisplayLink?
     private var lastFrameTimestamp: CFTimeInterval = 0
+    private var isSceneActive: Bool = false
     private var isBackgroundSuspended: Bool = false
+    private let gpuErrorRecoveryTracker = LiveGPUErrorRecoveryTracker()
     private var lastReportedLightMode: Bool = false
     private var caretBlinkTimer: Timer?
     private var caretBlinkStartTime: CFTimeInterval = CACurrentMediaTime()
@@ -318,7 +320,9 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         super.viewDidAppear(animated)
         syncSafeAreaInsets()
         setNeedsStatusBarAppearanceUpdate()
-        resumeMetalLoop()
+        if view.window?.windowScene?.activationState == .foregroundActive {
+            handleDidBecomeActive()
+        }
     }
 
     deinit {
@@ -329,9 +333,21 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         client.stop()
     }
 
-    // MARK: - Scene Lifecycle (0Hz Background Suspension)
+    // MARK: - Scene Lifecycle (Apple Metal Backgrounding & 0Hz Suspension)
 
+    /// Stops new Metal drawable acquisition immediately on deactivation (`sceneWillResignActive`)
+    /// per Apple's Metal backgrounding contract while keeping foreground resources resident.
+    func handleWillResignActive() {
+        isSceneActive = false
+        displayLink?.isPaused = true
+        caretBlinkTimer?.invalidate()
+        caretBlinkTimer = nil
+    }
+
+    /// Drains all in-flight Metal command buffers (`suspendGPUWork`), blocks background submissions,
+    /// and reclaims volatile GPU VRAM on `sceneDidEnterBackground`.
     func suspendMetalLoop() {
+        isSceneActive = false
         isBackgroundSuspended = true
         displayLink?.isPaused = true
         caretBlinkTimer?.invalidate()
@@ -339,6 +355,7 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         idleReclaimWorkItem?.cancel()
         idleReclaimWorkItem = nil
         canvasView.clearAccessibilityCache()
+        renderer.suspendGPUWork()
         renderer.enterIdleMemoryReclaim()
         // Stop Voice Mode & release audio hardware cleanly when entering background
         if state.voiceModeActive {
@@ -348,23 +365,35 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         }
     }
 
-    func resumeMetalLoop(refreshData: Bool = false) {
-        let wasSuspended = isBackgroundSuspended
+    /// Unblocks ZeroKit GPU resources and refreshes host data on `sceneWillEnterForeground`
+    /// without starting live drawable acquisition until `handleDidBecomeActive()`.
+    func handleWillEnterForeground() {
         isBackgroundSuspended = false
+        renderer.resumeGPUWork()
+        idleReclaimWorkItem?.cancel()
+        idleReclaimWorkItem = nil
+        syncSafeAreaInsets()
+        refreshFlowAndWorkOnForeground()
+        state.markDirty()
+    }
+
+    /// Enables live 120Hz Metal rendering once foreground-active (`sceneDidBecomeActive`).
+    func handleDidBecomeActive() {
+        let wasSuspended = isBackgroundSuspended || !isSceneActive
+        isSceneActive = true
+        isBackgroundSuspended = false
+        gpuErrorRecoveryTracker.resetRetryBudgetForRecovery()
+        renderer.resumeGPUWork()
         idleReclaimWorkItem?.cancel()
         idleReclaimWorkItem = nil
         lastFrameTimestamp = 0
         caretBlinkStartTime = CACurrentMediaTime()
         syncSafeAreaInsets()
-        if refreshData || wasSuspended {
+        if wasSuspended {
             refreshFlowAndWorkOnForeground()
         }
         state.markDirty()
         requestRender()
-    }
-
-    func handleWillEnterForeground() {
-        resumeMetalLoop(refreshData: true)
     }
 
     private func refreshFlowAndWorkOnForeground() {
@@ -458,6 +487,58 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
             }
             return rendered.cgImage
         }
+        renderer.onLiveSubmissionCompleted = { [weak self] submissionID in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let completion = self.gpuErrorRecoveryTracker.recordCompleted(
+                    submissionID: submissionID,
+                    currentSessionId: self.state.activeSessionId,
+                    currentModalEpoch: self.state.modalInstanceEpoch
+                )
+                if completion.shouldPublishConfirmedScene, let confirmed = completion.confirmedScene {
+                    self.renderer.commitPresentedScene(confirmed)
+                    self.axSceneGeneration &+= 1
+                    self.canvasView.updateAccessibilityScene(
+                        confirmed,
+                        state: self.state,
+                        selection: self.renderer.selection,
+                        generation: self.axSceneGeneration
+                    )
+                }
+            }
+        }
+        renderer.onCommandBufferError = { [weak self] submissionID, _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let decision = self.gpuErrorRecoveryTracker.recordError(
+                    submissionID: submissionID,
+                    currentSessionId: self.state.activeSessionId,
+                    currentModalEpoch: self.state.modalInstanceEpoch
+                )
+                if decision.isRetryExhausted {
+                    self.displayLink?.isPaused = true
+                }
+                if decision.shouldRollbackPublishedScene {
+                    if let rollback = decision.rollbackScene {
+                        self.renderer.commitPresentedScene(rollback)
+                        self.axSceneGeneration &+= 1
+                        self.canvasView.updateAccessibilityScene(
+                            rollback,
+                            state: self.state,
+                            selection: self.renderer.selection,
+                            generation: self.axSceneGeneration
+                        )
+                    } else {
+                        self.renderer.clearPresentedScene()
+                        self.canvasView.clearAccessibilityCache()
+                    }
+                }
+                if decision.shouldRetry && self.isSceneActive && !self.isBackgroundSuspended {
+                    self.requestRender()
+                }
+            }
+        }
+
         renderer.onRequestSessionImage = { [weak self] sessionId, imageKey in
             guard let self, !sessionId.isEmpty, !imageKey.isEmpty else { return }
             let cacheKey = "\(sessionId)/\(imageKey)"
@@ -652,6 +733,8 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
             object: nil
         )
         state.reduceMotionEnabled = UIAccessibility.isReduceMotionEnabled
+        state.reduceTransparencyEnabled = UIAccessibility.isReduceTransparencyEnabled
+        state.increaseContrastEnabled = UIAccessibility.isDarkerSystemColorsEnabled
         nc.addObserver(
             self,
             selector: #selector(handleAccessibilityDisplayOptionChanged(_:)),
@@ -662,6 +745,12 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
             self,
             selector: #selector(handleAccessibilityDisplayOptionChanged(_:)),
             name: UIAccessibility.reduceTransparencyStatusDidChangeNotification,
+            object: nil
+        )
+        nc.addObserver(
+            self,
+            selector: #selector(handleAccessibilityDisplayOptionChanged(_:)),
+            name: UIAccessibility.darkerSystemColorsStatusDidChangeNotification,
             object: nil
         )
     }
@@ -675,6 +764,8 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
 
     @objc private func handleAccessibilityDisplayOptionChanged(_ note: Notification) {
         state.reduceMotionEnabled = UIAccessibility.isReduceMotionEnabled
+        state.reduceTransparencyEnabled = UIAccessibility.isReduceTransparencyEnabled
+        state.increaseContrastEnabled = UIAccessibility.isDarkerSystemColorsEnabled
         state.markDirty()
         requestRender()
     }
@@ -713,25 +804,32 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         let proxy = WeakIOSDisplayLinkProxy(target: self)
         let link = CADisplayLink(target: proxy, selector: #selector(WeakIOSDisplayLinkProxy.tick(_:)))
         link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 120, preferred: 120)
+        // Start paused until `sceneDidBecomeActive` confirms foreground activation.
+        link.isPaused = true
         link.add(to: .main, forMode: .common)
         self.displayLink = link
     }
 
-    func requestRender() {
-        guard !isBackgroundSuspended else { return }
-        let wake = { [weak self] in
-            guard let self, !self.isBackgroundSuspended else { return }
-            self.idleReclaimWorkItem?.cancel()
-            self.idleReclaimWorkItem = nil
-            if self.displayLink?.isPaused == true {
-                self.lastFrameTimestamp = 0
-                self.displayLink?.isPaused = false
-            }
+    @MainActor
+    private func wakeDisplayLinkOnMain() {
+        guard !isBackgroundSuspended && isSceneActive && !gpuErrorRecoveryTracker.isRetryExhausted else { return }
+        idleReclaimWorkItem?.cancel()
+        idleReclaimWorkItem = nil
+        if displayLink?.isPaused == true {
+            lastFrameTimestamp = 0
+            displayLink?.isPaused = false
         }
+    }
+
+    nonisolated func requestRender() {
         if Thread.isMainThread {
-            wake()
+            MainActor.assumeIsolated {
+                wakeDisplayLinkOnMain()
+            }
         } else {
-            DispatchQueue.main.async(execute: wake)
+            Task { @MainActor [weak self] in
+                self?.wakeDisplayLinkOnMain()
+            }
         }
     }
 
@@ -746,7 +844,7 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
     }
 
     func drawFrame(_ link: CADisplayLink) {
-        guard !isBackgroundSuspended else {
+        guard !isBackgroundSuspended && isSceneActive && !gpuErrorRecoveryTracker.isRetryExhausted else {
             link.isPaused = true
             return
         }
@@ -816,9 +914,18 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         guard encoded else {
             return
         }
-        renderer.commitPresentedScene(scene)
-        axSceneGeneration &+= 1
-        canvasView.updateAccessibilityScene(scene, state: state, selection: renderer.selection, generation: axSceneGeneration)
+        let deferPublish = gpuErrorRecoveryTracker.shouldDeferUnconfirmedScenePublication
+        gpuErrorRecoveryTracker.recordSubmitted(
+            submissionID: renderer.lastSubmittedZeroKitSubmissionID,
+            scene: scene,
+            modalEpoch: state.modalInstanceEpoch,
+            deferredPublication: deferPublish
+        )
+        if !deferPublish {
+            renderer.commitPresentedScene(scene)
+            axSceneGeneration &+= 1
+            canvasView.updateAccessibilityScene(scene, state: state, selection: renderer.selection, generation: axSceneGeneration)
+        }
 
         let hasMomentum = (momentumTarget != .none && abs(momentumVelocityY) > 12.0)
         let wantsContinuous = !state.allSpringsSettled
