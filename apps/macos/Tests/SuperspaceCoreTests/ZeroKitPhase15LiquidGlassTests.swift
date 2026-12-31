@@ -126,7 +126,11 @@ final class ZeroKitPhase15LiquidGlassTests: XCTestCase {
             let w = 128, h = 128
             let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
             desc.usage = [.renderTarget, .shaderRead]
+            #if os(macOS)
+            desc.storageMode = device.hasUnifiedMemory ? .shared : .managed
+            #else
             desc.storageMode = .shared
+            #endif
             let dst = try XCTUnwrap(device.makeTexture(descriptor: desc))
 
             var verts: [TextVertexGPU] = []
@@ -162,6 +166,13 @@ final class ZeroKitPhase15LiquidGlassTests: XCTestCase {
             enc.setFragmentBytes(&u, length: MemoryLayout<TextPassUniformsGPU>.stride, index: 0)
             enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: verts.count)
             enc.endEncoding()
+            #if os(macOS)
+            if dst.storageMode == .managed {
+                let blit = try XCTUnwrap(cmd.makeBlitCommandEncoder(), "Managed texture readback requires blit synchronization")
+                blit.synchronize(resource: dst)
+                blit.endEncoding()
+            }
+            #endif
             cmd.commit()
             cmd.waitUntilCompleted()
 

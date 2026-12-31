@@ -1,12 +1,12 @@
 {
-  "originHash" : "6b6dc6a9718f558cfabfa58f0407f53bb9c04b5eda8c0ead146b2f0a53d25a85",
+  "originHash" : "69b92f18cc82974ce34924e94899c92e46342dc27312b55d65e671cace7198ec",
   "pins" : [
     {
       "identity" : "zerokit",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/OskarGroth/ZeroKit.git",
       "state" : {
-        "revision" : "fe4a1dccf9ad33b7bb3f19df1287c197a8d768c4"
+        "revision" : "727e5e21db229b8c898508f05269609c889635be"
       }
     }
   ],

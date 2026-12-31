@@ -205,7 +205,11 @@ final class AgentInspectAndDiagnoseClickTests: XCTestCase {
         // Verify solid-black texture fails the non-blank framebuffer check.
         let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: 64, height: 64, mipmapped: false)
         desc.usage = [.shaderRead]
+        #if os(macOS)
+        desc.storageMode = device.hasUnifiedMemory ? .shared : .managed
+        #else
         desc.storageMode = .shared
+        #endif
         let blankTex = try XCTUnwrap(device.makeTexture(descriptor: desc))
         let blankPixels = [UInt8](repeating: 0, count: 64 * 64 * 4)
         blankTex.replace(region: MTLRegionMake2D(0, 0, 64, 64), mipmapLevel: 0, withBytes: blankPixels, bytesPerRow: 64 * 4)

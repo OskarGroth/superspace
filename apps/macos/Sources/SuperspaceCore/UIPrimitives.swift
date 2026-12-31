@@ -757,7 +757,7 @@ public enum UIPrimitives {
             _ = MacOSControls.drawSwitch(
                 into: zk,
                 id: id,
-                rect: switchRect,
+                rectPt: switchRect,
                 isOn: isOn,
                 progress: springs == nil ? progress : nil,
                 isPressed: isPressed && isEnabled,
@@ -853,7 +853,7 @@ public enum UIPrimitives {
             ctx.markNativeArtifactDrawIfActive()
             MacOSControls.drawSpinner(
                 into: zk,
-                rect: rect,
+                rectPt: rect,
                 phaseSeconds: phaseSeconds,
                 color: resolvedColor,
                 opacity: opacity,
@@ -902,7 +902,7 @@ public enum UIPrimitives {
             ctx.markNativeArtifactDrawIfActive()
             MacOSControls.drawProgressBar(
                 into: zk,
-                rect: rect,
+                rectPt: rect,
                 progress: clamped,
                 clipPt: ctx.zeroKitClipPt(fromPx: clipPx),
                 layer: ctx.activeZeroKitLayer

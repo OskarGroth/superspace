@@ -8,6 +8,210 @@ import UniformTypeIdentifiers
 @_spi(ZeroKitGPU) import ZeroKitCore
 import simd
 
+// MARK: - Submission-Aware Live GPU Error Recovery Tracker
+
+/// Tracks submitted live `RenderScene`s against Metal command buffer completion/error callbacks
+/// so a failed GPU command buffer never leaves invisible interactive hit-testing or AX geometry active,
+/// never rolls back hit-testing into a different session (including `nil`) or modal context, counts
+/// every GPU failure even with overlapping pending submissions, publishes each deferred recovery scene
+/// upon validated GPU completion, and genuinely halts automatic retries once `maxConsecutiveRetries`
+/// is exhausted until a deliberate recovery trigger occurs.
+public final class LiveGPUErrorRecoveryTracker {
+    public struct CompletionDecision {
+        public let isFreshCompletion: Bool
+        public let confirmedScene: RenderScene?
+        public let shouldPublishConfirmedScene: Bool
+    }
+
+    public struct ErrorRecoveryDecision {
+        public let isLatestSubmission: Bool
+        public let shouldRollbackPublishedScene: Bool
+        public let rollbackScene: RenderScene?
+        public let shouldRetry: Bool
+        public let isRetryExhausted: Bool
+        public let interactionSuspended: Bool
+        public let consecutiveErrorCount: Int
+    }
+
+    private struct PendingSubmission {
+        let submissionID: UInt64
+        let scene: RenderScene
+        let modalEpoch: UInt64
+        let wasDeferred: Bool
+    }
+
+    public let maxConsecutiveRetries: Int
+    public private(set) var lastConfirmedScene: RenderScene? = nil
+    public private(set) var lastConfirmedModalEpoch: UInt64 = 0
+    public private(set) var lastConfirmedSubmissionID: UInt64 = 0
+    public private(set) var lastSubmittedID: UInt64 = 0
+    public private(set) var lastPublishedSubmissionID: UInt64 = 0
+    public private(set) var consecutiveErrorCount: Int = 0
+    public private(set) var interactionSuspendedForGPUError: Bool = false
+    /// Independent flag preserved across `resetRetryBudgetForRecovery()` until a valid GPU completion arrives.
+    private var awaitingConfirmedRecovery: Bool = false
+    private var pendingSubmissions: [PendingSubmission] = []
+
+    /// `true` once consecutive live command buffer errors exceed `maxConsecutiveRetries`,
+    /// instructing hosts to pause automatic display-link submissions until a deliberate recovery trigger.
+    public var isRetryExhausted: Bool {
+        consecutiveErrorCount > maxConsecutiveRetries
+    }
+
+    /// `true` while recovering from GPU error(s) — hosts must NOT publish unconfirmed interactive
+    /// geometry on submission until `recordCompleted(submissionID:...)` proves the GPU actually drew it.
+    public var shouldDeferUnconfirmedScenePublication: Bool {
+        awaitingConfirmedRecovery || consecutiveErrorCount > 0 || interactionSuspendedForGPUError
+    }
+
+    public init(maxConsecutiveRetries: Int = 3) {
+        self.maxConsecutiveRetries = max(0, maxConsecutiveRetries)
+    }
+
+    public func recordSubmitted(
+        submissionID: UInt64,
+        scene: RenderScene,
+        modalEpoch: UInt64 = 0,
+        deferredPublication: Bool = false
+    ) {
+        guard submissionID > 0 else { return }
+        lastSubmittedID = max(lastSubmittedID, submissionID)
+        if !deferredPublication {
+            lastPublishedSubmissionID = max(lastPublishedSubmissionID, submissionID)
+        }
+        pendingSubmissions.removeAll { $0.submissionID == submissionID }
+        pendingSubmissions.append(PendingSubmission(
+            submissionID: submissionID,
+            scene: scene,
+            modalEpoch: modalEpoch,
+            wasDeferred: deferredPublication
+        ))
+        if pendingSubmissions.count > 8 {
+            pendingSubmissions.removeFirst(pendingSubmissions.count - 8)
+        }
+    }
+
+    @discardableResult
+    public func recordCompleted(
+        submissionID: UInt64,
+        currentSessionId: String?,
+        currentModalEpoch: UInt64
+    ) -> CompletionDecision {
+        guard submissionID > 0, submissionID > lastConfirmedSubmissionID else {
+            return CompletionDecision(
+                isFreshCompletion: false,
+                confirmedScene: nil,
+                shouldPublishConfirmedScene: false
+            )
+        }
+        guard let match = pendingSubmissions.last(where: { $0.submissionID == submissionID })
+            ?? pendingSubmissions.last(where: { $0.submissionID < submissionID }) else {
+            return CompletionDecision(
+                isFreshCompletion: false,
+                confirmedScene: nil,
+                shouldPublishConfirmedScene: false
+            )
+        }
+        lastConfirmedSubmissionID = match.submissionID
+        lastConfirmedScene = match.scene
+        lastConfirmedModalEpoch = match.modalEpoch
+        pendingSubmissions.removeAll { $0.submissionID <= submissionID }
+
+        let contextMatches = (match.scene.activeSessionId == currentSessionId) && (match.modalEpoch == currentModalEpoch)
+        // Only reset error/exhaustion counters when the completed submission actually matches live
+        // session & modal context — a stale/mismatched completion must never silently restore an exhausted budget!
+        guard contextMatches else {
+            return CompletionDecision(
+                isFreshCompletion: true,
+                confirmedScene: nil,
+                shouldPublishConfirmedScene: false
+            )
+        }
+
+        consecutiveErrorCount = 0
+        interactionSuspendedForGPUError = false
+        let hasRemainingDeferred = pendingSubmissions.contains { $0.wasDeferred }
+        if !hasRemainingDeferred {
+            awaitingConfirmedRecovery = false
+        }
+        let shouldPublish = match.wasDeferred
+        if shouldPublish {
+            lastPublishedSubmissionID = max(lastPublishedSubmissionID, match.submissionID)
+        }
+        return CompletionDecision(
+            isFreshCompletion: true,
+            confirmedScene: match.scene,
+            shouldPublishConfirmedScene: shouldPublish
+        )
+    }
+
+    /// Resets the retry exhaustion counter on deliberate host/user recovery triggers (e.g., foreground
+    /// activation, window key/deminiaturize) while preserving `awaitingConfirmedRecovery` so unconfirmed
+    /// submissions remain deferred until a validated GPU completion arrives.
+    public func resetRetryBudgetForRecovery() {
+        if consecutiveErrorCount > 0 {
+            consecutiveErrorCount = 0
+            awaitingConfirmedRecovery = true
+        }
+    }
+
+    public func recordError(
+        submissionID: UInt64,
+        currentSessionId: String?,
+        currentModalEpoch: UInt64
+    ) -> ErrorRecoveryDecision {
+        pendingSubmissions.removeAll { $0.submissionID == submissionID }
+        // Always account for every GPU command buffer failure regardless of whether a newer submission
+        // is already in flight, so continuous overlapping failures still reach `isRetryExhausted`.
+        consecutiveErrorCount += 1
+        awaitingConfirmedRecovery = true
+        let exhausted = isRetryExhausted
+
+        let hasNewerPending = pendingSubmissions.contains { $0.submissionID > submissionID }
+        let isLatest = !hasNewerPending && (submissionID == 0 || submissionID >= lastSubmittedID)
+        // Roll back whenever the failed submission IS the currently published interactive scene
+        // (even if a newer *deferred* submission is still pending!) OR when it is the latest submission.
+        let isCurrentlyPublished = (submissionID > 0 && submissionID == lastPublishedSubmissionID)
+        let shouldRollback = isCurrentlyPublished || isLatest
+        let validatedRollback: RenderScene? = {
+            guard let confirmed = lastConfirmedScene else { return nil }
+            guard confirmed.activeSessionId == currentSessionId,
+                  lastConfirmedModalEpoch == currentModalEpoch else {
+                return nil
+            }
+            return confirmed
+        }()
+
+        if shouldRollback {
+            lastPublishedSubmissionID = (validatedRollback != nil) ? lastConfirmedSubmissionID : 0
+            let suspended = (validatedRollback == nil)
+            interactionSuspendedForGPUError = suspended
+            return ErrorRecoveryDecision(
+                isLatestSubmission: isLatest,
+                shouldRollbackPublishedScene: true,
+                rollbackScene: validatedRollback,
+                shouldRetry: isLatest && !exhausted,
+                isRetryExhausted: exhausted,
+                interactionSuspended: suspended,
+                consecutiveErrorCount: consecutiveErrorCount
+            )
+        }
+
+        if exhausted {
+            interactionSuspendedForGPUError = (validatedRollback == nil)
+        }
+        return ErrorRecoveryDecision(
+            isLatestSubmission: false,
+            shouldRollbackPublishedScene: false,
+            rollbackScene: validatedRollback,
+            shouldRetry: false,
+            isRetryExhausted: exhausted,
+            interactionSuspended: interactionSuspendedForGPUError,
+            consecutiveErrorCount: consecutiveErrorCount
+        )
+    }
+}
+
 // MARK: - High-Efficiency 120Hz Metal Compositor (Single-Engine ZeroKitCore.Compositor Host)
 
 public final class MetalRenderer {
@@ -27,6 +231,18 @@ public final class MetalRenderer {
     public var onRequestSessionImage: ((String, String) -> Void)?
     public var onFramePresented: ((Double) -> Void)?
     public var onGpuCompleted: ((Double) -> Void)?
+    /// Forwarded from `ZeroKitCore.Compositor.onCommandBufferError` when a live display command buffer errors.
+    public var onCommandBufferError: (@Sendable (_ submissionID: UInt64, _ error: Error?) -> Void)? {
+        get { callbackState.onCommandBufferError }
+        set { callbackState.onCommandBufferError = newValue }
+    }
+    /// Forwarded from `ZeroKitCore.Compositor.onLiveSubmissionCompleted` when a live display command buffer completes.
+    public var onLiveSubmissionCompleted: (@Sendable (_ submissionID: UInt64) -> Void)? {
+        get { callbackState.onLiveSubmissionCompleted }
+        set { callbackState.onLiveSubmissionCompleted = newValue }
+    }
+    /// Monotonic ZeroKit submission ID returned by the most recent successful `encode(...)`.
+    public private(set) var lastSubmittedZeroKitSubmissionID: UInt64 = 0
     public var isRemoteTerminalConnected: Bool = false
     public var remoteTerminalStatusLabel: String? = nil
 
@@ -64,6 +280,88 @@ public final class MetalRenderer {
     private var inflightGPUFrames: Int = 0
     private var pendingVolatileReclaim: Bool = false
     private var reclaimGeneration: UInt64 = 0
+    /// Number of live Metal command buffer errors reported by `ZeroKitCore.Compositor.onCommandBufferError`.
+    public var gpuCommandBufferErrorCount: Int {
+        callbackState.gpuCommandBufferErrorCount
+    }
+
+    /// Lock-protected, narrowly scoped `@Sendable` bridge for ZeroKit's background Metal completion callbacks
+    /// so `@Sendable` closures never capture non-Sendable `MetalRenderer` or `SuperspaceCompositorExtension`.
+    private final class ZeroKitCallbackState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _gpuCommandBufferErrorCount: Int = 0
+        private var _onCommandBufferError: (@Sendable (_ submissionID: UInt64, _ error: Error?) -> Void)?
+        private var _onLiveSubmissionCompleted: (@Sendable (_ submissionID: UInt64) -> Void)?
+        private var _pendingSlots: [ZeroKitCompletionSlot] = []
+        private var _invalidateBackdrop: (@Sendable () -> Void)?
+
+        var gpuCommandBufferErrorCount: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return _gpuCommandBufferErrorCount
+        }
+
+        var onCommandBufferError: (@Sendable (_ submissionID: UInt64, _ error: Error?) -> Void)? {
+            get { lock.lock(); defer { lock.unlock() }; return _onCommandBufferError }
+            set { lock.lock(); _onCommandBufferError = newValue; lock.unlock() }
+        }
+
+        var onLiveSubmissionCompleted: (@Sendable (_ submissionID: UInt64) -> Void)? {
+            get { lock.lock(); defer { lock.unlock() }; return _onLiveSubmissionCompleted }
+            set { lock.lock(); _onLiveSubmissionCompleted = newValue; lock.unlock() }
+        }
+
+        func setBackdropInvalidator(_ fn: @escaping @Sendable () -> Void) {
+            lock.lock()
+            _invalidateBackdrop = fn
+            lock.unlock()
+        }
+
+        func appendPendingSlot(_ slot: ZeroKitCompletionSlot) {
+            lock.lock()
+            _pendingSlots.append(slot)
+            lock.unlock()
+        }
+
+        func removePendingSlot(_ slot: ZeroKitCompletionSlot) {
+            lock.lock()
+            _pendingSlots.removeAll { $0 === slot }
+            lock.unlock()
+        }
+
+        var pendingSlotCount: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return _pendingSlots.count
+        }
+
+        func handleFrameCompleted(gpuMs: Double?) {
+            lock.lock()
+            let slot = _pendingSlots.first
+            lock.unlock()
+            let ms = gpuMs ?? 0
+            let valid = (gpuMs != nil && ms > 0 && ms.isFinite)
+            slot?.complete(gpuMs: ms, valid: valid, recordGpuMetric: true)
+        }
+
+        func handleLiveSubmissionCompleted(submissionID: UInt64) {
+            lock.lock()
+            let cb = _onLiveSubmissionCompleted
+            lock.unlock()
+            cb?(submissionID)
+        }
+
+        func handleCommandBufferError(submissionID: UInt64, error: Error?) {
+            lock.lock()
+            _gpuCommandBufferErrorCount += 1
+            let invalidate = _invalidateBackdrop
+            let cb = _onCommandBufferError
+            lock.unlock()
+            invalidate?()
+            cb?(submissionID, error)
+        }
+    }
+    private let callbackState = ZeroKitCallbackState()
 
     public let pipelines: MetalPipelineLibrary
     public let timingRing = FrameTimingRing(capacity: 128)
@@ -153,15 +451,29 @@ public final class MetalRenderer {
     /// Records whether the most recent onscreen `captureToPNGPath` write succeeded (separate from drawable presentation).
     public private(set) var lastCaptureSucceeded: Bool = true
     private var didUseZeroKitOffscreenCapture: Bool = false
-    private let zeroKitTimingLock = NSLock()
-    private var pendingZeroKitCompletionSlots: [ZeroKitCompletionSlot] = []
-
     /// Diagnostic count of armed in-flight ZeroKit GPU completion slots (for deterministic unit tests).
     internal var pendingZeroKitCompletionBoxCount: Int {
-        zeroKitTimingLock.lock()
-        let count = pendingZeroKitCompletionSlots.count
-        zeroKitTimingLock.unlock()
-        return count
+        callbackState.pendingSlotCount
+    }
+    /// Diagnostic reflection of the Reduce Transparency flag most recently forwarded into `ZeroKitCore.RenderContext`.
+    public var zeroKitReduceTransparencyActive: Bool {
+        zeroKitContext.reduceTransparency
+    }
+    /// Diagnostic reflection of the Increase Contrast flag most recently forwarded into `ZeroKitCore.RenderContext`.
+    public var zeroKitIncreaseContrastActive: Bool {
+        zeroKitContext.increaseContrast
+    }
+    /// Diagnostic count of vibrant (`.plusLighter` + `.plusDarker`) glyph instances emitted in `lastZeroKitScene`.
+    internal var lastZeroKitVibrantGlyphCount: Int {
+        guard let scene = lastZeroKitScene else { return 0 }
+        var total = 0
+        for layer in scene.layerVibrantLighterGlyphs {
+            for page in layer { total += page.count }
+        }
+        for layer in scene.layerVibrantDarkerGlyphs {
+            for page in layer { total += page.count }
+        }
+        return total
     }
 
     /// Diagnostic count of active in-flight GPU frames.
@@ -252,6 +564,38 @@ public final class MetalRenderer {
         zeroKitCompositor.trimOversizedTargets(currentPxW: currentPxW, currentPxH: currentPxH)
     }
 
+    /// Halts new GPU command buffer submissions across ZeroKit's shared compositor & texture pool
+    /// and waits for any currently committed buffers to be scheduled (prevents iOS background Metal crashes).
+    public func suspendGPUWork() {
+        zeroKitCompositor.resources.suspendGPUWork()
+    }
+
+    /// Resumes GPU command buffer submissions after foreground return.
+    public func resumeGPUWork() {
+        zeroKitCompositor.resources.resumeGPUWork()
+    }
+
+    /// Returns `true` while shared GPU submissions are suspended (e.g. iOS background execution).
+    public var isGPUWorkSuspended: Bool {
+        zeroKitCompositor.resources.isGPUWorkSuspended
+    }
+
+    /// Runs ZeroKit's canonical `RenderScene.auditInvariants(...)` (finite HitRegion/clip geometry,
+    /// accessibility labels, ghost-click occlusion on `ZeroKitUI` controls, and GPU glass/vibrancy
+    /// polarity invariants) over the most recently prepared `ZeroKitCore.RenderScene`.
+    /// Call right after `prepareScene(...)` and before `encode(...)` / `encodeOffscreen(...)`.
+    public func auditLastZeroKitScene(
+        checkAccessibilityLabels: Bool = true,
+        checkDesignPolarity: Bool = true,
+        ignoredOcclusionIDs: Set<String> = []
+    ) -> ZeroKitCore.RenderScene.SceneInvariantReport? {
+        lastZeroKitScene?.auditInvariants(
+            checkAccessibilityLabels: checkAccessibilityLabels,
+            checkDesignPolarity: checkDesignPolarity,
+            ignoredOcclusionIDs: ignoredOcclusionIDs
+        )
+    }
+
     /// Reclaims idle GPU VRAM & allocator heap (~1.5s after 0 Hz display-link suspension, or on
     /// window hide / occlusion / miniaturize / iOS background): marks transient offscreen targets
     /// and the glyph atlas `.volatile` strictly AFTER all in-flight GPU command buffers complete,
@@ -294,9 +638,7 @@ public final class MetalRenderer {
         valid: Bool,
         recordGpuMetric: Bool
     ) {
-        zeroKitTimingLock.lock()
-        pendingZeroKitCompletionSlots.removeAll { $0 === slot }
-        zeroKitTimingLock.unlock()
+        callbackState.removePendingSlot(slot)
 
         if valid, let token, gpuMs > 0 && gpuMs.isFinite {
             timingRing.recordCompletedGpu(token: token, gpuMs: gpuMs)
@@ -333,9 +675,7 @@ public final class MetalRenderer {
         let lease = ZeroKitCompletionLease(slot: slot)
         let token = timingRing.beginFrameSlot(cpuMs: 0, drawableWaitMs: 0)
         slot.arm(owner: self, timingToken: token)
-        zeroKitTimingLock.lock()
-        pendingZeroKitCompletionSlots.append(slot)
-        zeroKitTimingLock.unlock()
+        callbackState.appendPendingSlot(slot)
         gpuMetricsLock.lock()
         inflightGPUFrames += 1
         pendingVolatileReclaim = false
@@ -445,15 +785,16 @@ public final class MetalRenderer {
         self.ctx = RenderContext(atlas: self.atlas, selection: self.selection)
 
         zkExt.attach(to: zkComp)
-        zkComp.onGpuCompleted = { [weak self] gpuMs in
-            guard let self else { return }
-            self.zeroKitTimingLock.lock()
-            let slot = self.pendingZeroKitCompletionSlots.first
-            self.zeroKitTimingLock.unlock()
-            let valid = (gpuMs > 0 && gpuMs.isFinite)
-            if let slot {
-                slot.complete(gpuMs: gpuMs, valid: valid, recordGpuMetric: true)
-            }
+        let cbState = self.callbackState
+        cbState.setBackdropInvalidator(zkExt.makeThreadSafeErrorInvalidator())
+        zkComp.onFrameCompleted = { _, gpuMs in
+            cbState.handleFrameCompleted(gpuMs: gpuMs)
+        }
+        zkComp.onLiveSubmissionCompleted = { submissionID in
+            cbState.handleLiveSubmissionCompleted(submissionID: submissionID)
+        }
+        zkComp.onCommandBufferError = { submissionID, error in
+            cbState.handleCommandBufferError(submissionID: submissionID, error: error)
         }
         self.atlas.onSymbolRasterizerChanged = { [weak self] rasterizer in
             self?.syncZeroKitSymbolRasterizer(rasterizer)
@@ -496,6 +837,8 @@ public final class MetalRenderer {
                 scale: safeScale,
                 isLightMode: Float(clamp01(state.themeSpring.position)) > 0.5,
                 time: Float(state.elapsedTime),
+                reduceTransparency: state.reduceTransparencyEnabled,
+                increaseContrast: state.increaseContrastEnabled || state.paletteContrast == .high,
                 reduceMotion: state.reduceMotionEnabled
             )
             zeroKitContext.skipDefaultBackdrop = true
@@ -735,7 +1078,9 @@ public final class MetalRenderer {
                 scale: s,
                 isLightMode: scene.lightMode > 0.5,
                 time: Float(scene.elapsedTime),
-                reduceMotion: false
+                reduceTransparency: state.reduceTransparencyEnabled,
+                increaseContrast: state.increaseContrastEnabled || state.paletteContrast == .high,
+                reduceMotion: state.reduceMotionEnabled
             )
             zeroKitContext.skipDefaultBackdrop = true
             for inst in ctx.layerUI[RenderLayer.base.rawValue] where abs(inst.params0.z) < 0.25 && inst.params0.w > 0.002 {
@@ -817,6 +1162,14 @@ public final class MetalRenderer {
         self.lastScene = scene
         self.lastCommandPaletteRectPt = scene.commandPaletteRectPt
         self.lastSettingsSheetRectPt = scene.settingsSheetRectPt
+    }
+
+    /// Clears the published hit-testing snapshot (fail-closed rollback when a live GPU command buffer errors
+    /// and no previously GPU-confirmed scene exists).
+    public func clearPresentedScene() {
+        self.lastScene = nil
+        self.lastCommandPaletteRectPt = .zero
+        self.lastSettingsSheetRectPt = .zero
     }
 
     // MARK: - Phase 2: Strictly Read-Only GPU Command Encoding (`ZeroKitCore.Compositor`)
@@ -930,9 +1283,7 @@ public final class MetalRenderer {
         if let completionLease, let completionSlot {
             completionLease.retainCompositor(zeroKitCompositor)
             completionSlot.arm(owner: self, timingToken: timingToken)
-            zeroKitTimingLock.lock()
-            pendingZeroKitCompletionSlots.append(completionSlot)
-            zeroKitTimingLock.unlock()
+            callbackState.appendPendingSlot(completionSlot)
             gpuMetricsLock.lock()
             inflightGPUFrames += 1
             pendingVolatileReclaim = false
@@ -985,6 +1336,7 @@ public final class MetalRenderer {
                 }
             }
             #endif
+            lastSubmittedZeroKitSubmissionID = metrics.submissionID
             lastCpuEncodeMs = metrics.cpuEncodeMs
             timingRing.updateSubmissionCpuMs(token: timingToken, cpuMs: metrics.cpuEncodeMs)
             lastBlurPyramidPassCount = metrics.blurPyramidPasses
@@ -1082,7 +1434,7 @@ public final class MetalRenderer {
             mipmapped: false
         )
         desc.usage = [.shaderRead]
-        desc.storageMode = .shared
+        desc.storageMode = device.zkCPUAccessibleTextureStorageMode
         guard let tex = device.makeTexture(descriptor: desc) else { return nil }
         tex.replace(
             region: MTLRegionMake2D(0, 0, w, h),
@@ -1207,15 +1559,37 @@ public final class MetalRenderer {
 
     // MARK: - Display P3 PNG Readback for Deterministic Visual Proofs
 
-    /// Copies a shared, single-sample 2D BGRA8 Metal texture into a Display P3 `CGImage`
-    /// without per-pixel CPU byte swapping, preserving exact premultiplied alpha.
-    public func makeDisplayP3CGImage(from texture: MTLTexture) -> CGImage? {
+    /// Copies a CPU-accessible (`.shared`, or `.managed` on macOS) single-sample 2D BGRA8 Metal texture
+    /// into a Display P3 `CGImage` without per-pixel CPU byte swapping, preserving exact premultiplied alpha.
+    ///
+    /// On discrete macOS GPUs where `texture.storageMode == .managed`, pass `alreadySynchronized: true` ONLY
+    /// when the caller already encoded `MTLBlitCommandEncoder.synchronize(resource:)` after GPU writes;
+    /// otherwise this helper encodes a synchronous blit `synchronize(resource:)` on `commandQueue` before `getBytes`.
+    public func makeDisplayP3CGImage(from texture: MTLTexture, alreadySynchronized: Bool = false) -> CGImage? {
+        #if os(macOS)
+        let isCPUReadable = (texture.storageMode == .shared || texture.storageMode == .managed)
+        #else
+        let isCPUReadable = (texture.storageMode == .shared)
+        #endif
         guard texture.textureType == .type2D,
               texture.sampleCount == 1,
-              texture.storageMode == .shared,
+              isCPUReadable,
               texture.pixelFormat == .bgra8Unorm || texture.pixelFormat == .bgra8Unorm_srgb else {
             return nil
         }
+        #if os(macOS)
+        if texture.storageMode == .managed && !alreadySynchronized {
+            guard let cmdBuf = commandQueue.makeCommandBuffer(),
+                  let blit = cmdBuf.makeBlitCommandEncoder() else {
+                return nil
+            }
+            blit.synchronize(resource: texture)
+            blit.endEncoding()
+            cmdBuf.commit()
+            cmdBuf.waitUntilCompleted()
+            guard cmdBuf.status == .completed else { return nil }
+        }
+        #endif
         let w = texture.width
         let h = texture.height
         guard w > 0, h > 0 else { return nil }

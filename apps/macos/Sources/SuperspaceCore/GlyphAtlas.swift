@@ -46,12 +46,16 @@ public enum GlyphVibrancy: UInt8, Equatable, Hashable, Sendable {
 
     /// Resolves vibrant glass-secondary ink cleanly when theme spring is settled in Dark Obsidian or Light Opal,
     /// preserving `PaletteContrast` adjustments (`.standard` / `.crisp` / `.high`) and falling back smoothly
-    /// during mid-transition theme morphs.
+    /// during mid-transition theme morphs or whenever Reduce Transparency replaces glass with an opaque backing.
     public static func resolvedGlassSecondary(
         lightMode: Float,
         contrastFactor: Float = 1.0,
-        fallbackColor: SIMD4<Float>
+        fallbackColor: SIMD4<Float>,
+        reduceTransparency: Bool = false
     ) -> (color: SIMD4<Float>, vibrancy: GlyphVibrancy) {
+        guard !reduceTransparency else {
+            return (fallbackColor, .none)
+        }
         if lightMode <= 0.05 {
             return glassSecondary(isLightMode: false, contrastFactor: contrastFactor)
         } else if lightMode >= 0.95 {

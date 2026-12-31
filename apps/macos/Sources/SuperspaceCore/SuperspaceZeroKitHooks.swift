@@ -259,12 +259,54 @@ public final class SuperspaceCompositorExtension {
     public private(set) var hasAllocatedSharpBackdropTexture: Bool = false
     /// Pixel dimensions of the lazily allocated 1/8-res `R8Unorm` content cloud mask, if allocated.
     public private(set) var contentCloudMaskSizePx: (width: Int, height: Int)? = nil
-    private var backdropCacheGeneration: UInt64 = 0
-    private var backdropCacheValid: Bool = false
-    private var backdropBlurCompletedValid: Bool = false
+    private final class BackdropErrorStateBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cacheGeneration: UInt64 = 0
+        private var cacheValid: Bool = false
+        private var blurCompletedValid: Bool = false
+        private var invalidatedByGPUError: Bool = false
+
+        func bumpGeneration(clearBase: Bool, clearBlur: Bool) -> UInt64 {
+            lock.lock()
+            cacheGeneration &+= 1
+            if clearBase { cacheValid = false }
+            if clearBlur { blurCompletedValid = false }
+            let gen = cacheGeneration
+            lock.unlock()
+            return gen
+        }
+
+        func complete(generation: UInt64, succeeded: Bool, baseValid: Bool, blurValid: Bool) {
+            lock.lock()
+            if !succeeded {
+                invalidatedByGPUError = true
+                cacheValid = false
+                blurCompletedValid = false
+            } else if cacheGeneration == generation {
+                if baseValid { cacheValid = true }
+                if blurValid { blurCompletedValid = true }
+            }
+            lock.unlock()
+        }
+
+        func invalidate() {
+            lock.lock()
+            invalidatedByGPUError = true
+            cacheValid = false
+            blurCompletedValid = false
+            lock.unlock()
+        }
+
+        func readAndClearError() -> (baseValid: Bool, blurValid: Bool, gpuError: Bool) {
+            lock.lock()
+            let state = (cacheValid, blurCompletedValid, invalidatedByGPUError)
+            invalidatedByGPUError = false
+            lock.unlock()
+            return state
+        }
+    }
+    private let backdropErrorStateBox = BackdropErrorStateBox()
     private var pendingBackdropCommit: (time: Float, light: Float, pulse: Float, config: BackdropConfig, vp: (Int, Int), generation: UInt64, didBase: Bool, didBlur: Bool)? = nil
-    private let backdropErrorLock = NSLock()
-    private var backdropInvalidatedByGPUError: Bool = false
     /// When `true` (e.g. `encodeOffscreenDisplayP3(..., forceContoursRefresh: true)`), bypasses the 20 Hz
     /// backdrop cache and forces a fresh `contoursFragment` render.
     public var forceBackdropRefresh: Bool = false
@@ -345,34 +387,30 @@ public final class SuperspaceCompositorExtension {
     }
 
     private func bumpBackdropGeneration(clearBase: Bool, clearBlur: Bool) -> UInt64 {
-        backdropErrorLock.lock()
-        backdropCacheGeneration &+= 1
-        if clearBase { backdropCacheValid = false }
-        if clearBlur { backdropBlurCompletedValid = false }
-        let gen = backdropCacheGeneration
-        backdropErrorLock.unlock()
-        return gen
+        backdropErrorStateBox.bumpGeneration(clearBase: clearBase, clearBlur: clearBlur)
     }
 
     private func completeBackdropGPU(generation: UInt64, succeeded: Bool, baseValid: Bool, blurValid: Bool) {
-        backdropErrorLock.lock()
-        if !succeeded {
-            backdropInvalidatedByGPUError = true
-            backdropCacheValid = false
-            backdropBlurCompletedValid = false
-        } else if backdropCacheGeneration == generation {
-            if baseValid { backdropCacheValid = true }
-            if blurValid { backdropBlurCompletedValid = true }
+        backdropErrorStateBox.complete(generation: generation, succeeded: succeeded, baseValid: baseValid, blurValid: blurValid)
+    }
+
+    /// Marks the cached Living Backdrop & Cloud Mist pyramid invalid after an external GPU command buffer error
+    /// so the very next frame re-renders fresh backdrop content cleanly (thread-safe).
+    public func noteExternalGPUError() {
+        backdropErrorStateBox.invalidate()
+    }
+
+    /// Returns a `@Sendable` backdrop invalidation closure capturing ONLY the lock-protected flag state
+    /// (avoiding non-Sendable captures of `SuperspaceCompositorExtension` under Swift 6 strict concurrency).
+    internal func makeThreadSafeErrorInvalidator() -> @Sendable () -> Void {
+        let stateBox = backdropErrorStateBox
+        return {
+            stateBox.invalidate()
         }
-        backdropErrorLock.unlock()
     }
 
     private func readBackdropCompletionState() -> (baseValid: Bool, blurValid: Bool, gpuError: Bool) {
-        backdropErrorLock.lock()
-        let state = (backdropCacheValid, backdropBlurCompletedValid, backdropInvalidatedByGPUError)
-        backdropInvalidatedByGPUError = false
-        backdropErrorLock.unlock()
-        return state
+        backdropErrorStateBox.readAndClearError()
     }
 
     /// Finalizes encode-scoped SwiftUI preview completion tokens and backdrop cache state after
@@ -492,7 +530,7 @@ public final class SuperspaceCompositorExtension {
             mipmapped: false
         )
         desc.usage = [.shaderRead]
-        desc.storageMode = .shared
+        desc.storageMode = device.zkCPUAccessibleTextureStorageMode
         guard let tex = device.makeTexture(descriptor: desc) else {
             throw NSError(domain: "SuperspaceCompositorExtension", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to allocate fallback texture"])
         }
@@ -794,8 +832,9 @@ public final class SuperspaceCompositorExtension {
 
         func recordPendingCompletion(didBase: Bool, didBlur: Bool, gen: UInt64) {
             guard didBase || didBlur else { return }
-            passCtx.commandBuffer.addCompletedHandler { [weak self] cb in
-                self?.completeBackdropGPU(
+            let box = backdropErrorStateBox
+            passCtx.commandBuffer.addCompletedHandler { cb in
+                box.complete(
                     generation: gen,
                     succeeded: cb.status == .completed,
                     baseValid: didBase,

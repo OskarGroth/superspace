@@ -1082,17 +1082,19 @@ public final class RenderContext {
         guard !text.isEmpty, opacity > 0.005 else { return 0 }
         if activeLayer == .nativeArtifact { hasNativeArtifactDraws = true }
         if let zk = zeroKitContext {
+            let resolvedVibrancy: ZeroKitCore.GlyphVibrancy = zk.reduceTransparency ? .none : Self.zeroKitVibrancy(for: vibrancy)
+            let resolvedColor: SIMD4<Float> = (zk.reduceTransparency && vibrancy != .none) ? pal.skyTextMuted : color
             return zk.drawText(
                 text,
                 xPt: x,
                 yPt: y,
                 role: Self.zeroKitFontRole(for: role),
                 sizePt: sizePt,
-                color: color,
+                color: resolvedColor,
                 opacity: opacity,
                 clipPt: zeroKitClipPt(fromPx: clipPx),
                 layer: activeZeroKitLayer,
-                vibrancy: Self.zeroKitVibrancy(for: vibrancy)
+                vibrancy: resolvedVibrancy
             )
         }
         let c = SIMD4<Float>(color.x, color.y, color.z, color.w * opacity)
@@ -1129,6 +1131,8 @@ public final class RenderContext {
         guard opacity > 0.005, drawScale > 0.01 else { return false }
         if activeLayer == .nativeArtifact { hasNativeArtifactDraws = true }
         if let zk = zeroKitContext {
+            let resolvedVibrancy: ZeroKitCore.GlyphVibrancy = zk.reduceTransparency ? .none : Self.zeroKitVibrancy(for: vibrancy)
+            let resolvedColor: SIMD4<Float> = (zk.reduceTransparency && vibrancy != .none) ? pal.skyTextMuted : color
             return zk.drawSymbol(
                 name,
                 centerXPt: cx,
@@ -1136,11 +1140,11 @@ public final class RenderContext {
                 pointSize: pointSize,
                 drawScale: drawScale,
                 role: Self.zeroKitFontRole(for: role),
-                color: color,
+                color: resolvedColor,
                 opacity: opacity,
                 clipPt: zeroKitClipPt(fromPx: clipPx),
                 layer: activeZeroKitLayer,
-                vibrancy: Self.zeroKitVibrancy(for: vibrancy)
+                vibrancy: resolvedVibrancy
             )
         }
         guard let sym = atlas.symbolEntry(name: name, pointSize: pointSize, role: role, scale: scale) else {

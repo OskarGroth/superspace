@@ -252,7 +252,7 @@ final class WorkspaceAccessibilityBridge {
     }
 
     func postComposerValueChanged() {
-        guard isAXNotificationActive, let host = hostView else { return }
+        guard isAXNotificationActive, let host = hostView, host.renderer.lastScene != nil else { return }
         let scope = currentModalScope(for: host)
         guard scope == .main, !host.state.voiceModeActive else { return }
         if containerElementsById["container:composer"] == nil
@@ -267,7 +267,7 @@ final class WorkspaceAccessibilityBridge {
     }
 
     func postComposerSelectionChanged() {
-        guard isAXNotificationActive, let host = hostView else { return }
+        guard isAXNotificationActive, let host = hostView, host.renderer.lastScene != nil else { return }
         let scope = currentModalScope(for: host)
         guard scope == .main, !host.state.voiceModeActive else { return }
         if containerElementsById["container:composer"] == nil
@@ -283,7 +283,7 @@ final class WorkspaceAccessibilityBridge {
 
     func postSecondaryFieldValueChanged(_ fieldId: SecondaryTextFieldID) {
         // SECURITY INVARIANT: Never emit valueChanged notifications for secure pairing credentials
-        guard fieldId != .pairHostCode, isAXNotificationActive, let host = hostView else { return }
+        guard fieldId != .pairHostCode, isAXNotificationActive, let host = hostView, host.renderer.lastScene != nil else { return }
         let scope = currentModalScope(for: host)
         guard KeyboardFocusNavigator.isSecondaryFieldAllowed(
             fieldId,
@@ -960,6 +960,19 @@ final class WorkspaceAccessibilityBridge {
         host.controller.handle(action: action)
         host.state.markDirty()
         return true
+    }
+
+    /// Invalidates all cached accessibility elements and resets notification diffing state
+    /// when presented scene geometry is cleared fail-closed (e.g. after an unrecoverable GPU error).
+    func clearPresentedAccessibilityState() {
+        invalidateAllCachedElements()
+        lastLayoutSignature = ""
+        lastLayoutScope = nil
+        lastFocusNotificationKey = nil
+        if isAXNotificationActive, let host = hostView {
+            let target: AnyObject = host.window ?? host
+            postNotification(.layoutChanged, element: target)
+        }
     }
 
     private func invalidateAllCachedElements() {
