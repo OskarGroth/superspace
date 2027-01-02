@@ -8,20 +8,22 @@
   Operating systems were built for apps and windows. Superspace is an open-source, Metal-rendered spatial workspace
   for the post-OS era, where <strong>Claude Code</strong>, <strong>Codex</strong>, and <strong>Antigravity</strong>
   plan, build, preview, and verify work together alongside <strong>Ari</strong>, your customizable companion.<br />
-  Summon it over any Mac app or reach it from your iPhone over private Tailscale. Zero cloud relays. Zero telemetry.
+  Summon it over any Mac app or reach it from the native iOS app and Solid 2 web companion over private Tailscale.
+  Zero cloud relays. Zero telemetry.
 </p>
 
 <p>
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-18181b?style=flat-square" /></a>
   <a href="SECURITY.md"><img alt="Zero Telemetry" src="https://img.shields.io/badge/telemetry-zero-18181b?style=flat-square" /></a>
   <img alt="Metal 120Hz" src="https://img.shields.io/badge/ui-Metal%20120Hz-18181b?style=flat-square" />
-  <img alt="macOS + Tailscale" src="https://img.shields.io/badge/platform-macOS%20%2B%20Tailscale-18181b?style=flat-square" />
+  <img alt="macOS + iOS + Tailscale" src="https://img.shields.io/badge/platform-macOS%20%2B%20iOS%20%2B%20Tailscale-18181b?style=flat-square" />
 </p>
 
 <p>
   <a href="https://superspace.sh">Website</a> ·
   <a href="https://superspace.sh/changelog/">Changelog</a> ·
   <a href="#quickstart">Quickstart</a> ·
+  <a href="docs/PRODUCT.md">Vision &amp; Non-Goals</a> ·
   <a href="docs/ARCHITECTURE.md">Architecture</a> ·
   <a href="apps/macos/ARCHITECTURE.md">Metal Engine</a> ·
   <a href="SECURITY.md">Security</a>
@@ -122,15 +124,16 @@ Read the full threat model in [`SECURITY.md`](SECURITY.md) and [`docs/SECURITY.m
 ## Architecture
 
 ```text
-  macOS Metal App (120Hz, 0Hz idle)            /  Web & iPhone (Solid 2)
-    · Spatial overlay + 5-finger pinch           · 127.0.0.1:4317 / Tailscale Serve
-    · Ari Companion Orb + living backdrops       · Zero-content Web Push
-    · Sandboxed SwiftUI #Preview & Simulator     · 60s single-use QR pairing
-    · Embedded web artifacts & Mac windows
+  macOS & iOS Metal Apps (ZeroKit 120Hz, 0Hz idle)  /  Web Companion (Solid 2)
+    · Shared AppKit/SwiftUI-free SuperspaceCore       · 127.0.0.1:4317 / Tailscale Serve
+    · Spatial overlay, Ari Orb & full-duplex voice    · Zero-content Web Push
+    · Sandboxed SwiftUI #Preview & Simulator (macOS)  · 60s single-use QR pairing
+    · Native iOS triage, VoiceOver & Face ID (iOS)    · Opaque-origin sandboxed visuals
                       └───────────────┬───────────────┘
                                       ▼
        Superspace Host (Node + SQLite + SSE + Local Whisper & MLX Voice)
-              · Durable agent mail, parallel cohorts, Goals, Constellation log
+              · Durable agent mail, parallel cohorts, Work/Goals, Routines,
+                inline @mentions, git checkpoints, quota & Seatbelt proxy
          ┌────────────────────────────┼────────────────────────────┐
          ▼                            ▼                            ▼
    Claude Runner                Codex Runner               Antigravity Runner
@@ -142,12 +145,13 @@ Read the full threat model in [`SECURITY.md`](SECURITY.md) and [`docs/SECURITY.m
 
 ## Documentation & License
 
-- [Architecture](docs/ARCHITECTURE.md) — Host, detached runners, SQLite state, Solid 2 web UI, and Metal engine
-- [Metal Engine Internals](apps/macos/ARCHITECTURE.md) — Compositor pipeline, glyph atlas, IME, accessibility, and zero-copy surface bridges
+- [Product Vision, Principles & Non-Goals](docs/PRODUCT.md) — What Superspace is, surface parity, core challenges, and explicit boundaries
+- [Architecture](docs/ARCHITECTURE.md) — Host, detached runners, SQLite state, `server/` subsystems, native apps, and Solid 2 web companion
+- [Metal Engine Internals](apps/macos/ARCHITECTURE.md) — `ZeroKitCore.Compositor`, `SuperspaceCore`, macOS/iOS shells, and sandboxed helpers
 - [Security & Threat Model](docs/SECURITY.md) — Private network, sandboxes, and trust boundaries
 - [Design Philosophy](docs/design/README.md) — Open-canvas Dark Obsidian & Light Opal craft
-- [Development & Testing](docs/TESTING.md) — Running checks, synthetic demo, and verification
-- [Reference Projects](docs/REFERENCES.md) — Ideas adapted from OpenClaw, bb, and T3 Code
+- [Development & Testing](docs/TESTING.md) — Running checks, synthetic demo, and verification across Node, Web, macOS, and iOS
+- [Reference Projects](docs/REFERENCES.md) — Ideas adapted from OpenClaw, bb, T3 Code, and ZeroKit
 - [Contributing](CONTRIBUTING.md)
 
 Licensed under the [MIT License](LICENSE). Built by [Oskar Groth](https://github.com/OskarGroth).

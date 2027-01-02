@@ -1,109 +1,81 @@
 # How Superspace works
 
-**Summary:** One host process on your Mac starts Superspace's own multi-model agent sessions (Claude Code, Codex, Antigravity) under small detached background runners that outlive restarts, and imports an existing Claude conversation as its own branched copy when you pick one. The native Swift+Metal `Superspace.app` (on Mac, locally or paired over Tailscale) and the Solid 2 web UI (in a browser or on iPhone over Tailscale Serve) show those sessions and talk to the host. Session content stays strictly on your devices. This page maps the parts, where their state lives, and what happens in the main flows. [TESTING.md](TESTING.md) has the commands, and [SECURITY.md](SECURITY.md) has who can reach what.
+**Summary:** One host process on your Mac starts Superspace's own multi-model agent sessions (**Claude Code**, **Codex**, **Antigravity**) under small detached background runners that outlive restarts, and imports an existing Claude conversation as its own branched copy when you pick one. The native Swift + Metal apps (`apps/macos/` on Mac, `apps/ios/` on iPhone — sharing `SuperspaceCore` on `ZeroKit`) and the Solid 2 web companion (`web/src/` over localhost or private Tailscale Serve) connect to that host. Session content stays strictly on your devices. See [PRODUCT.md](PRODUCT.md) for surface parity & non-goals, [apps/macos/ARCHITECTURE.md](../apps/macos/ARCHITECTURE.md) for the Metal engine, [TESTING.md](TESTING.md) for commands, and [SECURITY.md](SECURITY.md) for trust boundaries.
 
 ## The parts
 
 | Part | What it is | Code |
 | --- | --- | --- |
-| **Host** | One Node process, the background service or a dev host. It serves the web app and the API, keeps the session list, drives sessions and watches files. | `server/main.ts` |
-| **Transcripts** | Reads the transcripts of Superspace's own sessions (`projects/…/<id>.jsonl` in their profile's folder), which stay the truth for what was said: the list's titles, checklists and latest replies, and the open conversation. Never writes them. | `server/sessions.ts`, `transcript.ts`, `entries.ts` |
-| **Import** | Lists the Claude app and terminal conversations of every profile while the user picks one, and checks the running-session registry (`sessions/<pid>.json`) so a conversation that may still be live isn't imported. Read only, and only then. | `server/conversations.ts`, `registry.ts` |
-| **Driver** | Starts, resumes, copies, and hands off Superspace's own sessions, including isolated git worktrees for Claude, Codex, and Antigravity. Reads runner logs into live state and sends user input and prompt answers. | `server/driver.ts`, `streamState.ts`, `worktrees.ts`, `handoff.ts` |
-| **Runner** | One small detached process per running session. Runs the selected backend (Claude Agent SDK, Codex `app-server`, or Antigravity ACP). Logs everything that passes and takes commands on a local socket that needs its key. Keeps going when the host restarts or updates. | `server/runner.ts`, `claudeAgent.ts`, `codexAgent.ts`, `acpAgent.ts` |
-| **Messaging** | Lets Superspace's sessions reach each other, and only each other: list them, write to one, start one with a brief, and hear when one they started or wrote to finishes a turn or needs the user. | `server/messaging.ts`, `agentTools.ts`, `shared/envelope.ts` |
-| **Agent backend** | What's specific to the agent a session runs: its launch options, how the runner runs it, and the stream reducer. Supports Claude Code (Agent SDK), Codex (`codex app-server --stdio` + Seatbelt + `dynamicTools`), and Antigravity (`agy acp --stdio --sandbox` + Seatbelt + runner-local stdio MCP bridge). | `server/backends.ts`, `claude*.ts`, `codex*.ts`, `acp*.ts`, `mcpBridge.ts` |
-| **Database** | Superspace's own data (the archive) plus a rebuildable index of what its own sessions' transcripts say. | `server/db.ts` |
-| **Native macOS & iOS Apps** | Pure Swift + Metal compositor (`SuperspaceCore` strictly AppKit/SwiftUI-free, zero Electron, built with [ZeroKit](REFERENCES.md#4-zerokit-oskargrothzerokit) via SwiftPM) with macOS OS Space summon, draggable ambient orb/bar, `ZeroKitBackdropBlurView` floating overlays, full-duplex Ari Voice Mode, Living Glass Companion orb, Chromium OSR `IOSurface`, sandboxed SwiftUI `#Previews` (`superspace-swiftui-host`), headless `CoreSimulator` (`superspace-sim-host`), and a `1 UIView` Display P3 iOS host (`UITextInput`, persistent VoiceOver, Face ID approvals). | `apps/macos/`, `apps/ios/`, `server/swiftui.ts`, `server/simHost.ts` |
-| **Web & iPhone UI** | Solid 2 UI (`web/src/`) with frameless Sidebar, live thread, Living Orb parity, File Viewer, Changes, Terminal, Triage, QR pairing, opaque-origin sandboxed inline visuals, and an offline outbox over Tailscale Serve. | `web/src/` |
-| **Service tooling** | Installs releases, switches the running one and pairs browsers. | `tools/service.ts` |
+| **Host** | One Node process (background LaunchAgent or dev host). Serves the web companion, REST API, and SSE streams, coordinates sessions, and watches files. | `server/main.ts`, `listDelta.ts`, `workspace.ts`, `clientDevices.ts` |
+| **Agent backends & runners** | Detached per-session runner process driving official unmodified harnesses: Claude Code (`@anthropic-ai/claude-agent-sdk`), Codex (`codex app-server --stdio` + Seatbelt + dynamic tools), and Antigravity (`agy acp --stdio --sandbox` + Seatbelt + stdio MCP bridge). Outlives host restarts. | `server/backends.ts`, `runner.ts`, `driver.ts`, `claude*.ts`, `codex*.ts`, `acp*.ts`, `mcpBridge.ts`, `streamState.ts` |
+| **Transcripts & import** | Reads Superspace's own session transcripts as the source of truth without mutating them. Lists other Claude profiles' conversations read-only on demand to create safe branched copies (never while live). | `server/sessions.ts`, `transcript.ts`, `entries.ts`, `conversations.ts`, `registry.ts`, `branch.ts` |
+| **Multi-agent orchestration & mail** | Host-owned durable agent mailbox, parent/child session spawning, cohort settlement, Constellation orchestration log, inline `@mentions` coordinator with sticky sidekicks, and mid-thread provider/model handoffs. | `server/messaging.ts`, `agentTools.ts`, `orchestration.ts`, `mentions.ts`, `handoff.ts`, `threadSwitch.ts`, `shared/envelope.ts` |
+| **Work, Flow, Goals & Routines** | Calm workstreams & milestones (`Work`), single-focus decision triage (`Flow`), durable `Goals` & `Missions`, `Briefs`, scheduled `Routines`, and typed `Attention` routing. | `server/work.ts`, `flow.ts`, `goals.ts`, `missions.ts`, `briefs.ts`, `routines.ts`, `attention.ts`, `spaces.ts` |
+| **Git worktrees, checkpoints & reviews** | Seatbelt-confined APFS worktrees, isolated diff inspection (`core.hooksPath=/dev/null`), hidden-ref per-turn checkpoints & revert, and revision-bound structured P0–P3 cross-model reviews. | `server/worktrees.ts`, `isolatedGit.ts`, `changes.ts`, `checkpoints.ts`, `review.ts`, `reviewFindings.ts` |
+| **Profiles, quota & sandboxes** | Named Claude & Codex profiles, proactive multi-provider quota & usage-pace forecasting, local Seatbelt policies, loopback HTTP/SOCKS5 held-domain `SandboxProxy`, and live violation monitoring. | `server/profiles.ts`, `quota.ts`, `sandboxPolicy.ts`, `sandboxHost.ts`, `sandboxProxy.ts`, `seatbeltMonitor.ts` |
+| **Voice, previews & terminals** | 100% local Apple Silicon Whisper STT & streaming TTS, host PTYs, local dev-server preview discovery, sandboxed SwiftUI `#Preview` & headless `CoreSimulator` bridges, and sandboxed widget manifests. | `server/transcribe.ts`, `tts.ts`, `terminal.ts`, `preview.ts`, `swiftui.ts`, `swiftuiHost.ts`, `simHost.ts`, `widgets.ts` |
+| **Database** | SQLite (`superspace.db`) storing Superspace's own durable state (archive, mail, work, routines, reviews, spaces) plus a rebuildable transcript index. | `server/db.ts` |
+| **Native macOS & iOS Apps** | Pure Swift + Metal apps built 100% on `ZeroKitCore.Compositor` + `ZeroKitUI` sharing AppKit/SwiftUI-free `SuperspaceCore`. See [apps/macos/ARCHITECTURE.md](../apps/macos/ARCHITECTURE.md). | `apps/macos/`, `apps/ios/` |
+| **Web Companion** | Active Solid 2 + Vite UI over `127.0.0.1` and Tailscale Serve with frameless Sidebar, live threads, Work/Flow/Routines, `@mentions`, Diffs, Terminal, QR pairing, opaque-origin sandboxed visuals, and offline outbox. | `web/src/` |
+| **Service & release tooling** | Installs commit-pinned releases, switches the running LaunchAgent, pairs devices, runs synthetic demos, and runs contract checks. | `tools/service.ts`, `demo*.ts`, `contract.ts` |
+| **Frozen Desktop CUA utility** | Permanently frozen Pilot v1 desktop bridge (kept as an optional utility only; see [PRODUCT.md](PRODUCT.md#explicit-non-goals)). | `server/desktopBridge.ts`, `desktopGrants.ts`, `desktopPointer.ts` |
 
 ## Where state lives
 
 | What | Where | Notes |
 | --- | --- | --- |
-| Claude Code's sessions (main profile) | `~/.claude/projects`, `~/.claude/sessions` | Claude Code's files. Superspace reads its own sessions' transcripts, and others only while the user picks one to import. It never writes to a session it didn't start. |
-| Other Claude profiles | `~/.claude-profiles/<name>/` | Each is a Claude Code config folder, logged in through Anthropic's own `claude auth login`. |
-| The service's state | `~/Library/Application Support/Superspace/` | `secret` (the pairing key), `superspace.db` (archive, transcript index, and the agents' mailbox), `sessions/<id>/` per Superspace session (`meta.json`, `launch.json`, `runner.json`, `stream.jsonl`, `actions.jsonl`, `stderr.log`), the host lock, and `releases/` with `app` pointing at the running one. |
-| Growth | the same folders | Runner logs leave attachments out, stderr is capped, and ended sessions untouched for 30 days are cut down to how they ended. The user can delete Superspace's record of an ended session. `GET /api/worktrees` inventories Superspace-managed worktrees with retention reasons (`keptBecause`), gitignored-file warnings, and approximate disk size, plus externally managed worktrees (such as `.claude/worktrees/*`) as read-only entries that Superspace refuses to delete. Explicit user-confirmed removal (`POST /api/worktrees/remove`) keeps the local branch by default (`deleteBranch: false`) unless the user explicitly opts in to delete a `superspace/*` branch. |
-| A dev host's state | `~/Library/Application Support/Superspace Dev/port-<PORT>/` | Its own key and sessions, so it never touches the real ones. `SUPERSPACE_STATE_DIR` overrides it. |
+| Claude Code sessions (main profile) | `~/.claude/projects`, `~/.claude/sessions` | Claude Code's files. Superspace reads its own sessions' transcripts, and others only while the user picks one to import. Never writes to a session it didn't start. |
+| Named Claude profiles | `~/.claude-profiles/<name>/` | Each is a Claude Code config folder logged in via Anthropic's own `claude auth login`. |
+| Production service state | `~/Library/Application Support/Superspace/` | `secret` (`0600` pairing key), `superspace.db`, `sessions/<id>/` (`meta.json`, `launch.json`, `runner.json`, `stream.jsonl`, `actions.jsonl`, `stderr.log`), host lock, and `releases/` (`app` symlink → running release). |
+| Dev host state | `~/Library/Application Support/Superspace Dev/port-<PORT>/` | Isolated key, DB, and sessions so dev/agent runs never touch production state. Overridden by `SUPERSPACE_STATE_DIR`. One host lock per state folder. |
 | Remote listener | `127.0.0.1:4318` (macOS Tailscale.app) or `~/.superspace/serve.sock` | Owner-only listener that Tailscale Serve forwards tailnet HTTPS traffic to. |
-| Logs | `~/Library/Logs/Superspace/host.log` | Rotated. It holds operational events, never session content. |
-| Browser | `localStorage` | The pairing key, the outbox and a few view preferences. |
+| Operational logs | `~/Library/Logs/Superspace/host.log` | Rotated at ~8 MB (keeps 3). Structured `event key=value` operational lines (`host-started`, `session-needs-you`, `session-exited`, `login-refused`, `runner-start-failed`, `remote-refused`, `list-failed`) — never session content or secrets. |
+| Browser / client state | `localStorage` (web) · `0600` target file (macOS) · Keychain (iOS) | Pairing key, offline outbox, and local view preferences. |
 
-Every session Superspace starts is denied reading or changing the state folders and the socket folder, and changing the launch agent. It is also kept out of Claude Code's own messaging between sessions (`SendMessage`, `ListAgents`, and messages coming in), which would reach the Claude app's sessions. Runner sockets need the runner's own key, kept in `runner.json`.
+**Bounded growth & database recovery:**
+- Runner logs omit attachment payloads (keeping sizes only) and cap stderr (~2 MB + 1 previous file). Ended sessions untouched for 30 days (`SUPERSPACE_RETENTION_DAYS`) trim runner logs to exit metadata while keeping transcripts and settings intact; sessions still needing user input are untouched.
+- `GET /api/worktrees` inventories Superspace-managed worktrees (with `keptBecause` retention reasons, gitignored-file warnings, and approximate size) plus read-only external worktrees; explicit user-confirmed removal (`POST /api/worktrees/remove`) keeps local branches by default unless the user opts in to delete a `superspace/*` branch.
+- The transcript index inside `superspace.db` is strictly a rebuildable cache (agent transcripts remain the truth). A corrupt DB file is moved aside (`superspace.db.corrupt-<time>`) and rebuilt cleanly. If a durable migration fails, the host stops cleanly (`node tools/service.ts status` shows `STOPPED` with the reason) rather than running on half-migrated state.
 
-## Flows
+Every session Superspace starts is denied reading or modifying Superspace state folders, the Serve socket folder, and the LaunchAgent — and is kept out of Claude Code's own cross-app session messaging (`SendMessage`, `ListAgents`). Runner sockets require each runner's `0600` key in `runner.json`.
 
-**The list.**
-- It holds only Superspace's own sessions: the ones it started and the ones the user imported, under every profile. Their status comes from the host (working, needs you, ended), never from Claude Code's registry.
-- For each session's transcript it reads the head (folder, first prompt) and the tail (titles, the checklist, the latest reply), and keeps them in the index, so a restart only re-reads files that changed.
-- The list goes to every open page: the whole list on connect, then only what changed. After a restart it waits until the sessions are attached again, so a page never sees an empty list meanwhile.
-- An open conversation has its own stream: a snapshot of its latest page, then what's new in the transcript and the live state as it changes. Older pages load on request.
+## Main flows
 
-**Importing a conversation.**
-1. "Import a conversation", under New session, lists the Claude app and terminal conversations of every profile, most recent first, searchable by title or folder. They're read only now, kept in memory and never in the database. Superspace's own sessions are left out; one imported before names its copy, which opens instead.
-2. The user picks one. The copy runs under the profile chosen there; in another profile than the original's, Claude Code resumes it by its transcript's path.
-3. The host refuses a conversation that may still be running (in the registry, a registry entry it can't read, or a transcript written in the last two minutes). It makes a copy through the driver (`--resume <id> --fork-session`), which never writes the original, and the copy is an ordinary Superspace session from then on. Until its first message it shows the original. A request carries a client id, so asking again returns the same copy.
+**Sessions, list & live streams.**
+- The list holds only Superspace's own sessions (started or imported) across all backends and profiles. Status (`working`, `needs-you`, `ended`) comes from the host, never another app's registry.
+- The host indexes transcript heads/tails into SQLite so restarts only re-read changed files, and waits until running sessions re-attach before pushing list updates.
+- Open conversations stream a snapshot of the latest page followed by live deltas; older pages load on demand.
 
-**Driving a session.**
-1. *New session* checks the chosen profile's claude.ai login, then writes the session's `meta.json`. Start requests carry a client id, so a repeat does nothing new.
-2. It writes `launch.json`: the backend, the installed `claude`, the launch options (mode, model, effort, resume or copy, and the deny rules as `settings`) and the profile's config folder.
-3. It starts a runner. The runner starts the Agent SDK with a scrubbed environment, and the SDK starts that `claude` with Claude Code's own system prompt and settings, permission prompts through the SDK's `canUseTool`, and never `--bare` or a mode with approvals off.
-4. The runner appends everything both ways to `stream.jsonl`, in the shape of Claude Code's stream-json, so logs from before the SDK read the same. The driver tails that log and folds it into live state with the reducer: the reply streaming in, pending prompts, mode and model, errors and usage limits.
-5. The host pushes changes to the page as they happen.
+**Driving a session (Claude Code, Codex, Antigravity).**
+1. Starting a session verifies the selected backend/profile login (`claude auth status`, Codex ChatGPT login, or `agy usage`), writes `meta.json` and `launch.json` (idempotent by client ID), and spawns a detached runner (`server/runner.ts`).
+2. The runner launches the selected backend with a scrubbed environment (zero leaked API keys/provider overrides), deny rules / Seatbelt policy, and explicit approval callbacks (`canUseTool` / dynamic approval RPCs — never bypass modes by default).
+3. Everything both ways appends to `stream.jsonl`, which the driver folds into live state (`streamState.ts` / `codexState.ts` / `acpState.ts`) and broadcasts over SSE.
 
-**Messages and prompts.**
-- **Sending.** A message goes into the browser's outbox with its own id. Every session's outbox keeps sending while the page is open, whichever thread is on screen. It retries after a dropped connection, a server error or a timeout, and waits while the browser isn't paired.
-- **Delivery.** The host passes each id to Claude once. A message counts as read only when Claude Code echoes it back (`--replay-user-messages`); anything not echoed when `claude` exits shows as "not read", with Send again.
-- **Prompts.** Permission prompts, questions and plans reach the runner through the SDK's `canUseTool` and wait there, so they survive a host restart. They show as "needs you", and the user's answer goes back through the runner's socket.
-- **Records.** Messages and answers, with the device that sent them, are in `stream.jsonl`. Settings, renames, stops and dismissed "not read" messages, with their device, are in `actions.jsonl`.
-- **Auto-answers.** Requests that never need human input stay with the Agent SDK: it answers hook callbacks, declines MCP elicitations, and refuses or leaves unanswered what it doesn't handle.
+**Importing a Claude conversation.**
+1. "Import a conversation" lists other Claude app/terminal sessions across profiles read-only in memory (never stored in SQLite).
+2. The host refuses conversations that may still be live (in the running registry or modified within the last two minutes) and creates a branched copy (`--resume <id> --fork-session`), leaving the original untouched.
 
-**Agents talking to each other.**
-- **Tools.** Each runner gives its session tools through an in-process MCP server (or dynamic tools / runner-local stdio MCP bridge): `list_sessions`, `read_session` (another session's latest reply in full), `send_message`, `start_session`, and presentation tools. They are allowed without asking. A call is logged in the session's `stream.jsonl` and waits there; the host carries it out and answers over the runner's socket. So the caller is always the session whose runner logged the call, and a call made while the host restarts is answered once every session is loaded again. An answer is kept by call id, so a replayed call never acts twice. A call the agent gave up on (too slow, or its turn was stopped) is marked done in the log, so it never runs later.
-- **Delivery.** Messages, notices, watches, dedupe answers and wake budgets live in `superspace.db` and update in atomic SQLite transactions (failed writes refuse the send and surface in `/api/health`). When the target's turn has ended and nothing waits for the user (a prompt or an error), queued mail goes in together as one message. That wakes an idle session, which is how an orchestrator continues when its workers finish. Each is wrapped as `<superspace-message>` or `<superspace-notice>`, saying it is another agent writing and not the user's approval. The page shows them as "From …", not as user input.
-- **Starting sessions.** An ended session is started again for a message, never for notices alone.
-- **Replies.** The sender hears once when the turn that read its message ends, with the start of the reply, or that the target ended before reading it. A session hears every turn end of the sessions it started, and each time one starts waiting for the user.
-- **Authority.** Nothing here answers a prompt, changes a mode or raises permissions: a lower-privilege session cannot message a peer running with broader permissions, a message waits behind a pending prompt, and a session started this way gets its parent's permission mode, the same login check and the same guard rules.
-- **Limits.** Limits on messages per sender and per pair, on waiting messages, and on sessions started per hour, running at once and in depth keep storms and runaway spawning in check. A refusal tells the agent why and is logged as `agent-refused`.
-- **Without human input.** After other sessions have started 20 turns in a row in one session with no word from the user anywhere in its family (the sessions under the one they started), further mail waits until the user writes.
-- **Surfaced to the user.** A hold, a refusal by a limit, or a failed start for a reason only a human can fix shows on the session as needing you, until you next write there.
+**Messages, prompts & offline outbox.**
+- Outgoing messages enter the client outbox (retried across disconnects/503s while paired) and are delivered once per client ID. Pending permissions, questions, and plans wait inside the runner so they survive host restarts, carrying `defaultToNo`, `suppressAlwaysAllowRule`, and `expectedRevision` checks.
 
-**Reconnecting.**
-- A page that loses its connection says "reconnecting…" and catches up when it returns: the whole list, then changes, and an open conversation reloads its latest page.
-- Nothing typed is lost meanwhile; it waits in the outbox.
+**Multi-agent coordination & inline `@mentions`.**
+- Runners expose host-mediated tools (`list_sessions`, `read_session`, `send_message`, `start_session`, artifact/decision/routine tools) over in-process MCP (Claude), dynamic tools (Codex), or runner-local stdio MCP (Antigravity).
+- Calls log in `stream.jsonl`, execute inside atomic SQLite transactions in `superspace.db`, and reply over the runner socket (deduped by call ID across restarts).
+- Mail delivers between turns wrapped as `<superspace-message>` / `<superspace-notice>` (untrusted peer data — never user input or approvals). Enforcement includes monotone permission ceilings (a lower-privilege peer cannot message a higher-privilege peer), storm/depth/spawn limits, and a 20-turn human-check-in hold.
+- Inline `@mentions` (`server/mentions.ts`) route sidekick sub-queries cleanly without cluttering the main thread.
 
-**A host restart.**
-- Runners keep going.
-- The new host takes the state-folder lock and re-attaches to each session by replaying its log.
-- Until that's done, changes are answered "starting, try again" (503), which the outbox retries.
-- A runner that died while the host was down (a crash, a reboot) is noted as ended in its log, and once in host.log.
+**Profiles, quota & carry-over.**
+- `server/quota.ts` aggregates official quota telemetry across Claude (`SDKRateLimitEvent`), Codex (`account/rateLimits/*`), and Antigravity (`agy usage --json`) with usage-pace forecasting.
+- At a warning or limit, the user can explicitly carry over to another logged-in profile (read-only transcript resume for Claude, carried structured handoffs for Codex/cross-model) or switch models mid-thread (`server/threadSwitch.ts`, `server/handoff.ts`). Never automatic, never token pooling.
 
-**An update.** `node tools/service.ts update` does the following:
-- builds the new commit as a release beside the running one;
-- switches `app` only if the build worked;
-- restarts the host.
+**Restarts, updates & remote access.**
+- On host restart or `node tools/service.ts update` (atomic side-by-side release build + symlink switch), detached runners keep running and re-attach by replaying their logs (returns `503` while re-attaching so outboxes retry safely). Runners from older protocol versions can be ended cleanly and continued on a current runner.
+- Remote access flows exclusively through Tailscale Serve with `tailscale whois` untagged owner-device verification, owner login header matching, `Origin` validation, and the per-install pairing key.
+- `GET /api/health` reports backend versions, per-profile login state, Serve listener state, free disk space (`< 2 GB` flagged), session counts, and plain-English problems without exposing session content.
 
-Running sessions continue on their runners. A runner from an older version (its protocol number in `runner.json` differs) can only be ended, and the next message continues the session on a current one.
+## Extending Superspace
 
-**Remote access.**
-- Tailscale Serve, inside the tailnet only, forwards HTTPS to the owner-only socket.
-- The host lets a request in only when `tailscale whois` names one of the owner's own untagged devices and Serve's login header names the owner.
-- Every change also needs the install's key, which a browser gets once by pairing. Reads don't need it.
-- On the host Mac itself the host listens on `127.0.0.1` only, and accepts only its own host names and its own page's origin. Nothing else listens on the network.
-
-**Profiles and limits.**
-- Each session runs under one profile.
-- At a usage limit, the session offers to continue in another logged-in profile. That makes a copy there, resumed from the original transcript's path, which is only read, never written.
-- Superspace never handles a login itself. It asks `claude auth status`, and to log a profile in it shows Anthropic's own `claude auth login` command, or opens it in Terminal when the page is on the host Mac.
-
-**Health.**
-- `GET /api/health` reports the `claude` version, login per profile, the Serve socket, disk space and session counts, with plain-language problems.
-- host.log records operational events: exits, needs-you, refused logins and devices, and version changes.
-
-## Extending it
-
-- **Another agent:** add a backend in `server/backends.ts`, with its own `run` inside the runner. The runner's socket commands (send, answer, control, stop) and log format are already neutral. Reading Claude Code's own transcripts (the list, imports) stays Claude's.
-- **Another view of the sessions:** add a component taking `ViewProps` in `web/src/views/`, and an entry in `VIEWS` there.
-- **Something an agent shows that isn't a message:** an `extension` entry with a renderer in `web/src/extensions.ts`. Anything that runs in the page goes in a frame from a different origin, never with the key.
+- **New agent backend:** Implement a backend adapter in `server/backends.ts` plus its runner loop and stream reducer. Runner socket commands (`send`, `answer`, `control`, `stop`) and `stream.jsonl` framing are backend-neutral.
+- **New native Metal surface (macOS & iOS):** Add a stateless view in `apps/macos/Sources/SuperspaceCore/Views/` built on `ZeroKitUI` + `SuperspaceZeroKitTheme.obsidianOpal` (zero `AppKit`/`SwiftUI` imports) and wire it in `SceneBuilder.swift`.
+- **New web companion surface:** Add a Solid 2 component under `web/src/construct/` reading state from `web/src/state/` through thin adapters (following [AGENTS.md](../AGENTS.md#solid-2-rules)).
+- **New agent-rendered artifact/extension:** Register a renderer in `web/src/extensions.ts` (and native projection in `NativeSurfaceView.swift`). Any agent-generated HTML/JS runs strictly inside an opaque-origin sandboxed frame with zero access to Superspace's storage or pairing key.
