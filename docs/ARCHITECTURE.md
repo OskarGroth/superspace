@@ -30,14 +30,14 @@
 | Dev host state | `~/Library/Application Support/Superspace Dev/port-<PORT>/` | Isolated key, DB, and sessions so dev/agent runs never touch production state. Overridden by `SUPERSPACE_STATE_DIR`. One host lock per state folder. |
 | Remote listener | `127.0.0.1:4318` (macOS Tailscale.app) or `~/.superspace/serve.sock` | Owner-only listener that Tailscale Serve forwards tailnet HTTPS traffic to. |
 | Operational logs | `~/Library/Logs/Superspace/host.log` | Rotated at ~8 MB (keeps 3). Structured `event key=value` operational lines (`host-started`, `session-needs-you`, `session-exited`, `login-refused`, `runner-start-failed`, `remote-refused`, `list-failed`) — never session content or secrets. |
-| Browser / client state | `localStorage` (web) · `0600` target file (macOS) · Keychain (iOS) | Pairing key, offline outbox, and local view preferences. |
+| Browser / client state | `localStorage` (web) · `0600` `hosts.json` & `target.json` (macOS) · Keychain (iOS) | Per-origin pairing keys (`hosts.json`), selected host URL (`target.json`), offline outbox, and local view preferences. |
 
 **Bounded growth & database recovery:**
 - Runner logs omit attachment payloads (keeping sizes only) and cap stderr (~2 MB + 1 previous file). Ended sessions untouched for 30 days (`SUPERSPACE_RETENTION_DAYS`) trim runner logs to exit metadata while keeping transcripts and settings intact; sessions still needing user input are untouched.
 - `GET /api/worktrees` inventories Superspace-managed worktrees (with `keptBecause` retention reasons, gitignored-file warnings, and approximate size) plus read-only external worktrees; explicit user-confirmed removal (`POST /api/worktrees/remove`) keeps local branches by default unless the user opts in to delete a `superspace/*` branch.
 - The transcript index inside `superspace.db` is strictly a rebuildable cache (agent transcripts remain the truth). A corrupt DB file is moved aside (`superspace.db.corrupt-<time>`) and rebuilt cleanly. If a durable migration fails, the host stops cleanly (`node tools/service.ts status` shows `STOPPED` with the reason) rather than running on half-migrated state.
 
-Every session Superspace starts is denied reading or modifying Superspace state folders, the Serve socket folder, and the LaunchAgent — and is kept out of Claude Code's own cross-app session messaging (`SendMessage`, `ListAgents`). Runner sockets require each runner's `0600` key in `runner.json`.
+Every session Superspace starts is denied reading or modifying Superspace state folders and the Serve socket folder, denied changing the LaunchAgent, and kept out of Claude Code's own cross-app session messaging (`SendMessage`, `ListAgents`). Runner sockets require each runner's `0600` key in `runner.json`.
 
 ## Main flows
 

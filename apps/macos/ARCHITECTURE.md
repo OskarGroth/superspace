@@ -88,7 +88,7 @@ Foreign worlds render inside crisp 1px bounded viewports without breaking the Me
 
 ## 5. Security, Inspection & Verification
 
-- **Strict Network & Pairing Guards:** Native clients allow only `http://127.0.0.1:*`, `http://localhost:*`, or `https://*.ts.net`, use ephemeral cookie-free `URLSession`s with `SameOriginRedirectDelegate` (preventing `x-superspace-key` leaks across redirects), verify local hosts via HMAC-SHA256 `/api/pair/prove` before reading local `secret`, and store per-origin pairing keys with `0600` permissions (or iOS Keychain).
+- **Strict Network & Pairing Guards:** Native clients allow only `http://127.0.0.1:*`, `http://localhost:*`, or `https://*.ts.net`, use ephemeral cookie-free `URLSession`s with `SameOriginRedirectDelegate` (preventing `x-superspace-key` leaks across redirects), verify local hosts via HMAC-SHA256 `/api/pair/prove` before sending or installing the local `secret`, and store per-origin pairing keys with `0600` permissions (`hosts.json` on macOS, Keychain on iOS).
 - **Signed Native Updates:** `NativeAppUpdater.swift` verifies release manifests against the pinned Ed25519 public key (`tools/updater-public-ed25519-key.txt`).
 - **Headless Inspection & CI Gates:**
   - `0` `import AppKit` / `import SwiftUI` inside `SuperspaceCore/` (CI gate)

@@ -29,7 +29,7 @@ The flagship desktop (`apps/macos/`) and iPhone (`apps/ios/`) apps are pure Swif
 
 ## Solid 2 rules
 
-The web companion (`web/src/`) uses **Solid 2** (`solid-js`, `@solidjs/web`, `@solidjs/signals`, `@solidjs/vite-plugin`, pinned to the same exact RC). Solid 2 is neither React nor Solid 1 — habits from either cause subtle bugs.
+The web companion (`web/src/`) uses **Solid 2** (`solid-js`, `@solidjs/web`, and `@solidjs/signals` pinned to the exact same RC, paired with its matching `@solidjs/vite-plugin`). Solid 2 is neither React nor Solid 1 — habits from either cause subtle bugs.
 
 - Before writing or reviewing Solid code, read `node_modules/solid-js/skills/solid-2.0/SKILL.md` (or `node_modules/solid-js/CHEATSHEET.md`).
 - Never destructure props. Never write reactive state inside a memo, an effect's first (compute) function, or a component body.

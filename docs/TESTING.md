@@ -68,9 +68,15 @@ Quickest one-command synthetic launch (starts isolated demo fixtures + fake agen
 npm run demo
 ```
 
-Or run the demo fixture generator and host separately on a custom throwaway port (for screenshots, PRs, or native app inspection):
+Or run the demo fixture generator and host separately on a custom throwaway port (for screenshots, PRs, or native app inspection). Keep Terminal 1 running while Terminal 2 serves the host:
+
 ```bash
+# Terminal 1 (loops continuously to keep synthetic sessions alive)
 node tools/demo.ts /tmp/superspace-demo
+```
+
+```bash
+# Terminal 2 (start after Terminal 1 initializes /tmp/superspace-demo)
 SUPERSPACE_CLAUDE_DIR=/tmp/superspace-demo \
 SUPERSPACE_STATE_DIR=/tmp/superspace-demo/state \
 SUPERSPACE_CLAUDE_BIN=$PWD/tools/fake-claude.ts \
@@ -89,7 +95,7 @@ Requires Node `>= 23.6`, macOS 14+ (for native builds), and at least one officia
 npm install
 PORT=4396 npm run dev      # Hot-reloading web UI + dev host (isolated state in Superspace Dev/port-4396)
 ```
-Pair a browser once via the printed `#pair=...` link or **Settings (`⌘,`) → Safety & Host → Pair a device** (single-use 60s QR / 6-digit code).
+Pair a browser once via the printed `#pair=...` link, **Settings (`⌘,`) → Safety & Host → Pair a device** (native), or **Settings → Remote & Pairing** (web) using a single-use 60s QR / 6-digit code.
 
 ### Background service (LaunchAgent on `:4317`)
 The installed background service (`dev.superspace.host`) runs from commit-pinned releases under `~/Library/Application Support/Superspace/releases/` so your live workspace is never disturbed by checkout edits:
@@ -102,7 +108,7 @@ node tools/service.ts pair           # Print pairing links
 node tools/service.ts uninstall      # Remove LaunchAgent (keeps sessions & releases)
 ```
 
-Verify live service health: `curl -sf http://localhost:4317/api/health` (checks `ok: true`, `problems: []`, backend logins, Serve listener, disk space, and session counts).
+Verify live service health: `curl -sf http://localhost:4317/api/health` (checks `ok: true`, `problems: []`, backend logins, Serve listener, disk space, and session counts). If a SQLite migration fails, the host stops cleanly (`node tools/service.ts status` shows `STOPPED` with the reason) without leaving half-migrated state; see [ARCHITECTURE.md](ARCHITECTURE.md#where-state-lives) for database recovery details.
 
 ### Private remote access (Tailscale Serve only)
 ```bash
