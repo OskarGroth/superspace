@@ -56,26 +56,31 @@ Whenever building Settings (`⌘,`), Inspectors, or multi-control surfaces (> 5 
 - **Audience & progressive disclosure:** Never mix internal developer/engine diagnostics (`120Hz HUD`, `Stress Test`, `Chromium OSR` telemetry) into top-level consumer preferences — isolate them cleanly inside an `Advanced` category.
 - **Hover, keyboard focus & 0Hz discipline:** Every interactive row, switch, chip, and rail item provides subtle pointer-hover tonal feedback, respects reduced motion, and suspends cleanly to 0Hz once springs settle (never hold 120Hz for static badges or idle counters).
 
-## 4. Monochrome Palette & Full Light-Theme Parity
+## 4. Monochrome Palette, Full Light-Theme Parity & Canonical Naming
 
-- Derive all colors through `RenderContext.pal` (`ThemePalette`) and `mixColor(..., ..., pal.light)` so both **Dark Obsidian** (`light == 0`) and **Light Opal** (`light == 1`) remain crisp, high-contrast, and smoothly animatable.
+- Derive all colors through `SuperspaceZeroKitTheme.obsidianOpal` / `RenderContext.pal` (`ThemePalette`) and `mixColor(..., ..., pal.light)` so both **Dark Obsidian** (`light == 0`) and **Light Opal** (`light == 1`) remain crisp, high-contrast, and smoothly animatable (`respectsSystemAccent = false`).
 - Never hardcode dark-only alpha values or white text without a matching light-mode pair.
+- **Canonical naming:** Always call the left navigation **Sidebar** (never *"orbital rail"*) and the light theme **Light Opal** (never *"Nordic Daylight"*).
 
-## 5. Shared `UIPrimitives` Component Layer
+## 5. Shared `ZeroKitUI` & `UIPrimitives` Component Layer
 
-- Build native controls and modal sheets in `apps/macos/Sources/SuperspaceCore/` on top of `UIPrimitives` (`apps/macos/Sources/SuperspaceCore/UIPrimitives.swift`), which is strictly AppKit-free (`Foundation`, `CoreGraphics`, `simd` only):
+Native macOS (`apps/macos/`) and iOS (`apps/ios/`) surfaces render **100% through `ZeroKitCore.Compositor` + `ZeroKitUI`** calibrated by `SuperspaceZeroKitTheme.obsidianOpal` (`apps/macos/Sources/SuperspaceCore/SuperspaceZeroKitTheme.swift`) and `SuperspaceCompositorExtension` (`SuperspaceZeroKitHooks.swift`). Both layers are strictly AppKit/SwiftUI-free (`0` `import AppKit` / `import SwiftUI` inside `SuperspaceCore`):
+
+- **Prefer `ZeroKitUI` first** for standard native controls so they automatically inherit 120Hz spring physics, focus rings, LiftLayer optics, and accessibility:
+  - `ZeroKitUI.MacOSControls` (switches, spinners, progress bars, standard controls) calibrated via `SuperspaceZeroKitTheme.obsidianOpal` (`ControlSurfaceTokens`).
+  - `ZeroKitCore.TextFieldDescriptor` & `ZeroKitCore.TextFieldGroup` (including `isSecure` + `redactInInspector` for pairing keys/secrets).
+  - `ZeroKitMac.ZeroKitBackdropBlurView` (`CABackdropLayer` + `tracksLuma` + `onLumaCleared` Reduce Transparency fallback) for floating macOS overlays.
+- **Use `UIPrimitives` (`apps/macos/Sources/SuperspaceCore/UIPrimitives.swift`)** for Superspace-specific monochrome chrome and layout helpers built alongside `ZeroKitUI`:
   - `UIPrimitives.drawFieldLabel(...)` — sentence-case `11.5pt .medium` field/section labels.
   - `UIPrimitives.drawPrimaryButton(...)` — inverted monochrome primary CTA (`radius: 8`, `borderWidth: 0`).
   - `UIPrimitives.drawQuietButton(...)` — borderless secondary/ghost/danger/amber action (`radius: 8`, `borderWidth: 0`).
   - `UIPrimitives.drawTextWell(...)` — borderless recessed input well (`borderWidth: 0` unfocused; whisper `0.65pt` neutral hairline only when actively focused — never colored).
   - `UIPrimitives.drawSegmentedControl(...)` — borderless Apple segmented track with single lifted active pill (optional `amberIndex` strictly for `Super`).
-  - `UIPrimitives.drawToggleSwitch(...)` — monochrome Apple pill switch (`36×20pt`, `borderWidth: 0`) for boolean preferences.
-  - `UIPrimitives.drawSettingsGroup(...)` & `UIPrimitives.drawSettingsRowDivider(...)` — borderless flat tonal card (`radius: 12`) with quiet inset `0.5pt` row hairlines.
-  - `UIPrimitives.drawSettingRow(...)` — responsive two-column (`Title + 1-line consequence | Right control`) row with narrow-width stacked fallback.
-  - `UIPrimitives.drawCategoryRailItem(...)` — borderless left-rail / lane navigation item with optional quiet/amber count badge.
-  - `UIPrimitives.drawQuietChip(...)` — borderless compact chip (`h: 24`, `radius: 12`).
-  - `UIPrimitives.drawModalChrome(...)` — dimming scrim, shadow, 4-pass Dual-Kawase Liquid Glass card, top specular line, clean `15pt .semibold` title (no keycap badge), optional subtitle, and borderless `24×24` circular `×` close button.
-- Do not duplicate raw modal chrome, button rects, setting rows, or segmented tracks inline in view files.
+  - `UIPrimitives.drawToggleSwitch(...)` — monochrome Apple pill switch (`36×20pt`, `borderWidth: 0`, backed by `ZeroKitUI` tokens).
+  - `UIPrimitives.drawSettingsGroup(...)`, `UIPrimitives.drawSettingsRowDivider(...)`, and `UIPrimitives.drawSettingRow(...)` — borderless flat tonal cards (`radius: 12`) with responsive two-column rows and narrow-width stacked fallback.
+  - `UIPrimitives.drawCategoryRailItem(...)` & `UIPrimitives.drawQuietChip(...)` — borderless rail items and compact chips (`h: 24`, `radius: 12`).
+  - `UIPrimitives.drawModalChrome(...)` — dimming scrim, shadow, 6-mip Dual-Kawase Liquid Glass card, top specular line, clean `15pt .semibold` title (no keycap badge), optional subtitle, and borderless `24×24` circular `×` close button.
+- Never duplicate raw modal chrome, button rects, setting rows, switches, or segmented tracks inline in view files.
 
 ## 6. Domain Contract Completeness
 
@@ -97,8 +102,8 @@ Cross-check every control and card against `shared/types.ts` and `server/`:
 
 Before declaring any UI change complete:
 
-1. Verify `swift build --package-path apps/macos` succeeds with 0 errors and 0 warnings, and confirm zero `import AppKit` / `import SwiftUI` inside `SuperspaceCore`.
-2. Capture and visually inspect **both** **Dark Obsidian** and **Light Opal** screenshots of every affected surface, modal, narrow-width companion slot, and interactive state.
+1. Verify `(cd apps/macos && swift build -Xswiftc -warnings-as-errors && swift test -Xswiftc -warnings-as-errors)` passes with 0 errors and 0 warnings, confirm zero `import AppKit` / `import SwiftUI` inside `SuperspaceCore`, and confirm `apps/ios/` still builds for iOS Simulator.
+2. Run `.build/debug/superspace --verify-ax`, and capture & visually inspect **both** **Dark Obsidian** and **Light Opal** screenshots (via `--agent-inspect` / `tools/superspace-inspect-mcp.py` or a live synthetic `npm run demo` run) of every affected surface, modal, narrow-width companion slot, and interactive state.
 3. Audit the captures both **macro** and **micro**:
    - **Macro (Cold-Eyes):** Does the active posture own the screen cleanly with zero wasted half-screen void? Is the top ribbon quiet with zero duplicated controls? Is anything IDE creep or unnecessary chrome that should be deleted?
-   - **Micro (5 Anti-Slop Bans):** Check typography alignment, contrast, zero premature ellipsis truncation, zero stray strokes/keycaps/ALL-CAPS labels, and clean negative space.
+   - **Micro (5 Anti-Slop Bans):** Check typography alignment, contrast, zero premature ellipsis truncation, zero stray strokes/keycaps/ALL-CAPS labels, canonical naming (`Sidebar`, `Light Opal`), and clean negative space.

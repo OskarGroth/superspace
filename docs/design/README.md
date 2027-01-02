@@ -35,7 +35,8 @@ Every element belongs to one of three physical tiers:
 
 Superspace is designed in **strict monochrome first** — hierarchy comes from typography, spacing, and tonal elevation before a single drop of color enters the frame.
 
-- **Two equal themes:** **Dark Obsidian** (Dark mode) and **Light Opal** (Light mode). Both share the exact same monochrome contrast grammar, inverted primary CTAs, and optical depth — neither is an afterthought.
+- **Two equal themes:** **Dark Obsidian** (Dark mode) and **Light Opal** (Light mode — never *"Nordic Daylight"*). Both share the exact same monochrome contrast grammar, inverted primary CTAs, and optical depth — neither is an afterthought.
+- **Canonical chrome naming:** Call the left navigation **Sidebar** (never *"orbital rail"*).
 - **Color is strictly semantic:** Warm amber/apricot is reserved exclusively for items needing human input (`needs-you`), an active `Super` mode state, or active pins. Green/rose mark clear completion or destructive/error signals. Never use decorative accent outlines, ALL-CAPS telemetry headers, eyebrow labels above headings, or shortcut keycap clutter.
 
 ## 5. Living Companion Presence
